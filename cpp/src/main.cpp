@@ -1,5 +1,5 @@
 // PerfTray, C++ / Win32 version.
-// Same icon, tooltip, menu, settings dialog and settings file as the .NET version.
+// Same icon, tooltip, menu, settings dialog and saved settings as the .NET version.
 
 #ifndef UNICODE
 #define UNICODE
@@ -11,6 +11,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <stdint.h>
@@ -30,7 +31,8 @@
 // ===================================================================== settings
 // Full-scale values ("a bar is full at") for the bars with no natural 100%.
 // MB/s, 1 MB = 1,000,000 bytes. A reading above it fills the bar.
-// Stored in %APPDATA%\PerfTray\settings.ini, shared with the .NET version.
+// Stored as strings under HKCU\Software\PerfTray, shared with the .NET version.
+// No saved settings = first run.
 
 struct Settings
 {
@@ -40,61 +42,58 @@ struct Settings
 };
 
 static const double kBytesPerMB = 1000000.0;
+static const wchar_t kSettingsKey[] = L"Software\\PerfTray";
 static Settings g_settings;
 
-static bool SettingsPaths(wchar_t* dir, size_t dirLen, wchar_t* file, size_t fileLen)
+static bool ReadNumber(HKEY k, const wchar_t* name, double* out)
 {
-    wchar_t appdata[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return false;
-    _snwprintf_s(dir, dirLen, _TRUNCATE, L"%s\\PerfTray", appdata);
-    _snwprintf_s(file, fileLen, _TRUNCATE, L"%s\\settings.ini", dir);
+    wchar_t buf[64];
+    DWORD size = sizeof buf;
+    if (RegGetValueW(k, nullptr, name, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return false;
+    wchar_t* end = nullptr;
+    double v = wcstod(buf, &end);
+    if (end == buf || !(v > 0)) return false;
+    *out = v;
     return true;
+}
+
+static bool WriteNumber(HKEY k, const wchar_t* name, double v)
+{
+    wchar_t buf[32];
+    _snwprintf_s(buf, _TRUNCATE, L"%.10g", v);
+    return RegSetValueExW(k, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(buf),
+                          (DWORD)((wcslen(buf) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
 }
 
 static void LoadSettings(Settings& s)
 {
-    wchar_t dir[MAX_PATH + 16], file[MAX_PATH + 32];
-    if (!SettingsPaths(dir, _countof(dir), file, _countof(file))) return;
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return;
+    ReadNumber(k, L"NetDownMax", &s.netDown); // a missing or bad value keeps the default
+    ReadNumber(k, L"NetUpMax", &s.netUp);
+    ReadNumber(k, L"DiskMax", &s.disk);
+    RegCloseKey(k);
+}
 
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, file, L"rb") != 0 || !f) return;
-
-    char line[256];
-    while (fgets(line, sizeof line, f))
-    {
-        char* p = line;
-        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
-        char* eq = strchr(p, '=');
-        if (!eq) continue;
-        *eq = 0;
-
-        char* key = p;
-        while (*key == ' ' || *key == '\t') key++;
-        for (char* e = eq - 1; e >= key && (*e == ' ' || *e == '\t'); e--) *e = 0;
-
-        char* end = nullptr;
-        double v = strtod(eq + 1, &end);
-        if (end == eq + 1 || !(v > 0)) continue;
-
-        if (!strcmp(key, "NetDownMax")) s.netDown = v;
-        else if (!strcmp(key, "NetUpMax")) s.netUp = v;
-        else if (!strcmp(key, "DiskMax")) s.disk = v;
-    }
-    fclose(f);
+static bool SettingsSaved()
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return false;
+    double v;
+    bool ok = ReadNumber(k, L"NetDownMax", &v);
+    RegCloseKey(k);
+    return ok;
 }
 
 static bool SaveSettings(const Settings& s)
 {
-    wchar_t dir[MAX_PATH + 16], file[MAX_PATH + 32];
-    if (!SettingsPaths(dir, _countof(dir), file, _countof(file))) return false;
-    CreateDirectoryW(dir, nullptr);
-
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, file, L"wb") != 0 || !f) return false;
-    fprintf(f, "; PerfTray settings, values in MB/s\r\nNetDownMax=%.10g\r\nNetUpMax=%.10g\r\nDiskMax=%.10g\r\n",
-            s.netDown, s.netUp, s.disk);
-    return fclose(f) == 0;
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    bool ok = WriteNumber(k, L"NetDownMax", s.netDown) && WriteNumber(k, L"NetUpMax", s.netUp) &&
+              WriteNumber(k, L"DiskMax", s.disk);
+    RegCloseKey(k);
+    return ok;
 }
 
 // ===================================================================== start with Windows
@@ -147,6 +146,15 @@ static bool SetAutoStart(bool on)
     }
     RegCloseKey(k);
     return r == ERROR_SUCCESS;
+}
+
+// Start-up check: if Start with Windows is on but the entry points somewhere else
+// (the exe was moved, or the other version was used last), point it at this exe.
+static void FollowAutoStart()
+{
+    DWORD size = 0;
+    bool present = RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, nullptr, &size) == ERROR_SUCCESS;
+    if (present && !IsAutoStart()) SetAutoStart(true);
 }
 
 // ===================================================================== sampling
@@ -447,7 +455,8 @@ static bool GetNumber(HWND d, int id, double* out)
     return true;
 }
 
-static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM)
+// lp: nonzero on first run, where "Start with Windows" starts ticked.
+static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
@@ -457,12 +466,13 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM)
         SetNumber(d, IDC_NET_UP, g_settings.netUp);
         SetNumber(d, IDC_DISK, g_settings.disk);
         g_autoStartWhenOpened = IsAutoStart();
-        CheckDlgButton(d, IDC_AUTOSTART, g_autoStartWhenOpened ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(d, IDC_AUTOSTART, (lp || g_autoStartWhenOpened) ? BST_CHECKED : BST_UNCHECKED);
         SetForegroundWindow(d);
         return TRUE;
 
     case WM_COMMAND:
-        if (LOWORD(wp) == IDOK)
+        // No Cancel: OK, the close box and Esc (IDCANCEL) all save.
+        if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)
         {
             Settings s;
             if (!GetNumber(d, IDC_NET_DOWN, &s.netDown) || !GetNumber(d, IDC_NET_UP, &s.netUp) ||
@@ -481,30 +491,27 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM)
             EndDialog(d, IDOK);
             return TRUE;
         }
-        if (LOWORD(wp) == IDCANCEL)
-        {
-            EndDialog(d, IDCANCEL);
-            return TRUE;
-        }
         break;
     }
     return FALSE;
 }
 
-static void ShowSettings()
+// Closing the dialog always saves the settings, so the first-run dialog only ever appears once.
+static void ShowSettings(bool firstRun = false)
 {
     if (g_dlg)
     {
         SetForegroundWindow(g_dlg);
         return;
     }
-    DialogBoxParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc, 0);
+    DialogBoxParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc, firstRun ? 1 : 0);
     g_dlg = nullptr;
 }
 
 // ===================================================================== tray
 
 static const UINT WM_TRAY = WM_APP + 1;
+static const UINT WM_FIRST_RUN = WM_APP + 2;
 static UINT g_msgTaskbarCreated;
 static NOTIFYICONDATAW g_nid;
 static HICON g_icon;
@@ -559,7 +566,7 @@ static void ShowMenu()
     if (cmd == ID_SETTINGS) ShowSettings();
     else if (cmd == ID_EXIT)
     {
-        if (g_dlg) EndDialog(g_dlg, IDCANCEL);
+        if (g_dlg) SendMessageW(g_dlg, WM_COMMAND, IDOK, 0); // saves, like any close
         DestroyWindow(g_wnd);
     }
 }
@@ -579,6 +586,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_TRAY:
         if (LOWORD(lp) == WM_LBUTTONDBLCLK) ShowSettings();
         else if (LOWORD(lp) == WM_RBUTTONUP) ShowMenu();
+        return 0;
+    case WM_FIRST_RUN:
+        ShowSettings(true);
         return 0;
     case WM_DESTROY:
         KillTimer(h, 1);
@@ -652,7 +662,7 @@ static bool WriteTiles(const wchar_t* dir, const wchar_t* name, const double f[k
 
 static int SelfTest(const wchar_t* dir)
 {
-    CreateDirectoryW(dir, nullptr);
+    SHCreateDirectoryExW(nullptr, dir, nullptr); // creates missing parent folders too
     if (!SamplerInit()) return 1;
 
     Settings st; // defaults, like the .NET self-test
@@ -722,6 +732,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     }
 
     LoadSettings(g_settings);
+    FollowAutoStart();
     if (!SamplerInit())
     {
         MessageBoxW(nullptr, L"Could not open the performance counters.", L"PerfTray", MB_OK | MB_ICONERROR);
@@ -745,6 +756,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     g_icon = MakeIcon(idle);
     AddTrayIcon();
     SetTimer(g_wnd, 1, 1000, nullptr);
+
+    // Start-up check: no saved settings yet -> open the settings once the message loop runs.
+    if (!SettingsSaved()) PostMessageW(g_wnd, WM_FIRST_RUN, 0, 0);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)

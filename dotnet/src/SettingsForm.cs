@@ -15,7 +15,8 @@ namespace PerfTray
 
         public bool AutoStartChecked => _autoStart.Checked;
 
-        public SettingsForm(Settings s)
+        /// <param name="firstRun">"Start with Windows" starts ticked.</param>
+        public SettingsForm(Settings s, bool firstRun = false)
         {
             Text = "PerfTray Settings";
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -45,16 +46,15 @@ namespace PerfTray
                 Text = "Start with Windows",
                 Location = new Point(12, 146),
                 AutoSize = true,
-                Checked = AutoStartWhenOpened,
+                Checked = firstRun || AutoStartWhenOpened,
             };
             Controls.Add(_autoStart);
 
-            var ok = new Button { Text = "OK", Location = new Point(122, 176), Size = new Size(75, 23), DialogResult = DialogResult.OK };
-            var cancel = new Button { Text = "Cancel", Location = new Point(203, 176), Size = new Size(75, 23), DialogResult = DialogResult.Cancel };
+            // No Cancel: OK, the close box and Esc all close the dialog, and closing always saves.
+            var ok = new Button { Text = "OK", Location = new Point(203, 176), Size = new Size(75, 23), DialogResult = DialogResult.OK };
             Controls.Add(ok);
-            Controls.Add(cancel);
             AcceptButton = ok;
-            CancelButton = cancel;
+            CancelButton = ok;
         }
 
         private NumericUpDown AddRow(string label, int y, double value)

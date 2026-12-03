@@ -24,6 +24,7 @@ namespace PerfTray
         public TrayApp()
         {
             _settings = Settings.Load();
+            AutoStart.FollowExe();
             _sampler = new Sampler();
 
             var settingsItem = new MenuItem("&Settings...", (s, e) => ShowSettings()) { DefaultItem = true };
@@ -42,6 +43,19 @@ namespace PerfTray
             _timer = new Timer { Interval = 1000 };
             _timer.Tick += (s, e) => Tick();
             _timer.Start();
+
+            // Start-up check: no saved settings yet -> open the settings once the message loop runs.
+            if (!Settings.Exists)
+            {
+                var once = new Timer { Interval = 1 };
+                once.Tick += (s, e) =>
+                {
+                    once.Stop();
+                    once.Dispose();
+                    ShowSettings(firstRun: true);
+                };
+                once.Start();
+            }
         }
 
         private void Tick()
@@ -120,7 +134,11 @@ namespace PerfTray
             _currentHicon = hicon;
         }
 
-        private void ShowSettings()
+        /// <summary>
+        /// Closing the dialog always saves the settings (there is no Cancel),
+        /// so the first-run dialog only ever appears once.
+        /// </summary>
+        private void ShowSettings(bool firstRun = false)
         {
             if (_settingsForm != null)
             {
@@ -128,25 +146,24 @@ namespace PerfTray
                 return;
             }
 
-            using (_settingsForm = new SettingsForm(_settings))
+            using (_settingsForm = new SettingsForm(_settings, firstRun))
             {
-                if (_settingsForm.ShowDialog() == DialogResult.OK)
+                _settingsForm.ShowDialog();
+
+                _settingsForm.ApplyTo(_settings);
+                try { _settings.Save(); }
+                catch (Exception ex)
                 {
-                    _settingsForm.ApplyTo(_settings);
-                    try { _settings.Save(); }
+                    MessageBox.Show("Could not save the settings:\n" + ex.Message, "PerfTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+
+                // Only touch the registry if the box was actually changed.
+                if (_settingsForm.AutoStartChecked != _settingsForm.AutoStartWhenOpened)
+                {
+                    try { AutoStart.Set(_settingsForm.AutoStartChecked); }
                     catch (Exception ex)
                     {
-                        MessageBox.Show("Could not save the settings:\n" + ex.Message, "PerfTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    }
-
-                    // Only touch the registry if the box was actually changed.
-                    if (_settingsForm.AutoStartChecked != _settingsForm.AutoStartWhenOpened)
-                    {
-                        try { AutoStart.Set(_settingsForm.AutoStartChecked); }
-                        catch (Exception ex)
-                        {
-                            MessageBox.Show("Could not change the Start with Windows setting:\n" + ex.Message, "PerfTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        }
+                        MessageBox.Show("Could not change the Start with Windows setting:\n" + ex.Message, "PerfTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
             }

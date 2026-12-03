@@ -17,25 +17,30 @@ is the tooltip that appears when you hover over the icon.
 - **Always on.** Glance at the corner of the screen to see CPU, RAM, GPU,
   VRAM, disk and network, updated every second. Hover over the icon for exact
   numbers.
-- **Very small.** One exe of 20 to 46 KB. No installer, no runtime to
-  download, no services, no drivers, no admin rights.
+- **Very small and portable.** One exe of 20 to 46 KB: unzip and run. No
+  installer, no runtime to download, no services, no drivers, no admin rights.
 - **Very light.** The C++ version uses about 6 MB of memory and about 0.2% of
   one CPU core.
-- **Plain.** Classic Windows controls, a 3-line settings file, and no
+- **Plain.** Classic Windows controls, three settings in the registry, and no
   network access, telemetry or updater.
 
 ## Download
 
 Get the zip from [Releases](https://github.com/zhouyi311/performance-monitor/releases),
-unzip it anywhere and run `PerfTray.exe`. To have it start with Windows, tick
-**Start with Windows** in its settings.
+unzip it anywhere and run `PerfTray.exe`. The first time it runs, the
+settings open by themselves, with **Start with Windows** already ticked.
+
+PerfTray is portable: there is no installer. It writes nothing outside your
+own registry branch: its settings under `HKCU\Software\PerfTray` and, if
+Start with Windows is ticked, one entry under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
 There are two versions. They look and behave the same and share the same
-settings file. Only one runs at a time.
+settings. Only one runs at a time.
 
 | | C++ (recommended) | .NET |
 |---|---|---|
-| Zip | `PerfTray-1.0.0-cpp-x64.zip` | `PerfTray-1.0.0-dotnet.zip` |
+| Zip | `PerfTray-1.0.1-cpp-x64.zip` | `PerfTray-1.0.1-dotnet.zip` |
 | exe size | 46 KB | 20 KB |
 | Memory (private) | about 6 MB | about 35 MB |
 | CPU | about 0.2% of one core | about 0.2% of one core |
@@ -93,15 +98,22 @@ simply keeps the bar full.
 - **Double-click** to open the settings. Under "A bar is full at", enter
   the speeds in MB/s for network down, network up and disk read/write.
   The defaults are 12.5 MB/s each way for the network (100 Mbps) and
-  600 MB/s for the disk (SATA III).
+  600 MB/s for the disk (SATA III). There is no Cancel: closing the dialog
+  in any way saves it.
 - **Start with Windows** in the same dialog starts PerfTray when you sign
   in. It adds a `PerfTray` entry for your user under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which needs no admin
   rights and also appears in Task Manager under Startup apps. If you move the
-  exe, tick the box again so the entry points to the new location.
+  exe, run it once from the new place: on every start PerfTray checks the
+  entry and points it at itself.
 - **Right-click** for Settings and Exit.
 
-Settings are saved to `%APPDATA%\PerfTray\settings.ini`.
+Settings are saved in the registry under `HKCU\Software\PerfTray`, as the
+values `NetDownMax`, `NetUpMax` and `DiskMax` in MB/s. If that key is
+missing, PerfTray treats the start as its first run and opens the settings.
+
+To remove PerfTray completely, untick Start with Windows, exit it, delete
+`HKCU\Software\PerfTray` and delete the exe.
 
 On Windows 11, new tray icons start in the overflow (^) area. Drag the icon
 onto the taskbar, or turn it on under Settings > Personalization > Taskbar >

@@ -34,6 +34,22 @@ namespace PerfTray
             }
         }
 
+        /// <summary>
+        /// Start-up check: if Start with Windows is on but the entry points somewhere else
+        /// (the exe was moved, or the other version was used last), point it at this exe.
+        /// </summary>
+        public static void FollowExe()
+        {
+            try
+            {
+                bool present;
+                using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
+                    present = k?.GetValue(ValueName) != null;
+                if (present && !IsEnabled()) Set(true);
+            }
+            catch { /* leave it as it is */ }
+        }
+
         public static void Set(bool on)
         {
             using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
