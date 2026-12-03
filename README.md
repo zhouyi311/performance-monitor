@@ -43,6 +43,26 @@ settings file. Only one runs at a time.
 
 Measured on a 16-thread machine with an RTX 3090.
 
+### Which one?
+
+Both versions read the same Windows performance counters once a second and
+draw the same icon, so the numbers and the CPU cost are the same. The
+differences:
+
+- **Memory.** The C++ version is plain Win32 and loads nothing extra. The
+  .NET version starts the .NET runtime, Windows Forms and GDI+, and that
+  takes about 30 MB before PerfTray does anything. For something that runs
+  all day, the C++ version is the better choice.
+- **Dependencies.** The C++ exe uses only DLLs that come with Windows 10 and
+  11. The .NET exe needs .NET Framework 4.8, which is also part of Windows 10
+  and 11. Neither needs anything installed.
+- **Changing the code.** The .NET version is C# and Windows Forms, which is
+  easier to read and modify. The C++ version is one `main.cpp` of about 600
+  lines plus a dialog resource.
+- **Small details.** The .NET settings dialog uses spin boxes for the
+  numbers. The C++ dialog uses plain text boxes. The self-test writes PNG
+  previews in .NET and BMP previews in C++.
+
 ## The icon
 
 Eight horizontal bars, top to bottom, each 2 px tall at 100% scaling
