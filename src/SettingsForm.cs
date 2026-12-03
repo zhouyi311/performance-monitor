@@ -1,0 +1,68 @@
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace PerfTray
+{
+    /// <summary>Plain classic dialog: three numbers, OK / Cancel.</summary>
+    internal sealed class SettingsForm : Form
+    {
+        private readonly NumericUpDown _down, _up, _disk;
+
+        public SettingsForm(Settings s)
+        {
+            Text = "PerfTray 设置";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            ClientSize = new Size(300, 160);
+
+            _down = AddRow("网络下行上限:", 16, s.NetDownMax);
+            _up   = AddRow("网络上行上限:", 46, s.NetUpMax);
+            _disk = AddRow("硬盘读写上限:", 76, s.DiskMax);
+
+            Controls.Add(new Label
+            {
+                Text = "100 Mbps = 12.5 MB/s",
+                Location = new Point(12, 104),
+                AutoSize = true,
+            });
+
+            var ok = new Button { Text = "确定", Location = new Point(132, 126), Size = new Size(75, 23), DialogResult = DialogResult.OK };
+            var cancel = new Button { Text = "取消", Location = new Point(213, 126), Size = new Size(75, 23), DialogResult = DialogResult.Cancel };
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        private NumericUpDown AddRow(string label, int y, double value)
+        {
+            Controls.Add(new Label { Text = label, Location = new Point(12, y + 3), AutoSize = true });
+            var n = new NumericUpDown
+            {
+                Location = new Point(120, y),
+                Size = new Size(110, 20),
+                DecimalPlaces = 1,
+                Minimum = 0.1M,
+                Maximum = 100000M,
+                Increment = 1M,
+                TextAlign = HorizontalAlignment.Right,
+            };
+            n.Value = Math.Max(n.Minimum, Math.Min(n.Maximum, (decimal)value));
+            Controls.Add(n);
+            Controls.Add(new Label { Text = "MB/s", Location = new Point(236, y + 3), AutoSize = true });
+            return n;
+        }
+
+        public void ApplyTo(Settings s)
+        {
+            s.NetDownMax = (double)_down.Value;
+            s.NetUpMax = (double)_up.Value;
+            s.DiskMax = (double)_disk.Value;
+        }
+    }
+}
