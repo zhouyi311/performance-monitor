@@ -1,0 +1,703 @@
+// PerfTray, C++ / Win32 version.
+// Same icon, tooltip, menu, settings dialog and settings file as the .NET version.
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <math.h>
+#include "resource.h"
+
+#pragma comment(lib, "pdh.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "advapi32.lib")
+
+// ===================================================================== settings
+// Full-scale values ("a bar is full at") for the bars with no natural 100%.
+// MB/s, 1 MB = 1,000,000 bytes. A reading above it fills the bar.
+// Stored in %APPDATA%\PerfTray\settings.ini, shared with the .NET version.
+
+struct Settings
+{
+    double netDown = 12.5; // 100 Mbps
+    double netUp = 12.5;   // 100 Mbps
+    double disk = 600;     // SATA III
+};
+
+static const double kBytesPerMB = 1000000.0;
+static Settings g_settings;
+
+static bool SettingsPaths(wchar_t* dir, size_t dirLen, wchar_t* file, size_t fileLen)
+{
+    wchar_t appdata[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    _snwprintf_s(dir, dirLen, _TRUNCATE, L"%s\\PerfTray", appdata);
+    _snwprintf_s(file, fileLen, _TRUNCATE, L"%s\\settings.ini", dir);
+    return true;
+}
+
+static void LoadSettings(Settings& s)
+{
+    wchar_t dir[MAX_PATH + 16], file[MAX_PATH + 32];
+    if (!SettingsPaths(dir, _countof(dir), file, _countof(file))) return;
+
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, file, L"rb") != 0 || !f) return;
+
+    char line[256];
+    while (fgets(line, sizeof line, f))
+    {
+        char* p = line;
+        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+        char* eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+
+        char* key = p;
+        while (*key == ' ' || *key == '\t') key++;
+        for (char* e = eq - 1; e >= key && (*e == ' ' || *e == '\t'); e--) *e = 0;
+
+        char* end = nullptr;
+        double v = strtod(eq + 1, &end);
+        if (end == eq + 1 || !(v > 0)) continue;
+
+        if (!strcmp(key, "NetDownMax")) s.netDown = v;
+        else if (!strcmp(key, "NetUpMax")) s.netUp = v;
+        else if (!strcmp(key, "DiskMax")) s.disk = v;
+    }
+    fclose(f);
+}
+
+static bool SaveSettings(const Settings& s)
+{
+    wchar_t dir[MAX_PATH + 16], file[MAX_PATH + 32];
+    if (!SettingsPaths(dir, _countof(dir), file, _countof(file))) return false;
+    CreateDirectoryW(dir, nullptr);
+
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, file, L"wb") != 0 || !f) return false;
+    fprintf(f, "; PerfTray settings, values in MB/s\r\nNetDownMax=%.10g\r\nNetUpMax=%.10g\r\nDiskMax=%.10g\r\n",
+            s.netDown, s.netUp, s.disk);
+    return fclose(f) == 0;
+}
+
+// ===================================================================== sampling
+// CPU / GPU / network / disk through one PDH query (English counter names work on
+// any UI language), RAM through GlobalMemoryStatusEx, total VRAM from the registry.
+
+struct Sample
+{
+    double cpu, ram, gpu;           // %
+    uint64_t vramUsed, vramTotal;   // bytes
+    double netUp, netDown;          // bytes/s
+    double diskRead, diskWrite;     // bytes/s
+
+    double VramPercent() const { return vramTotal ? 100.0 * (double)vramUsed / (double)vramTotal : 0; }
+};
+
+static PDH_HQUERY g_query;
+static PDH_HCOUNTER g_cCpu, g_cGpu, g_cVram, g_cNetUp, g_cNetDown, g_cDiskRead, g_cDiskWrite;
+static BYTE* g_pdhBuf;       // reused between reads, grows to the largest instance list
+static DWORD g_pdhBufSize;
+static uint64_t g_vramTotal;
+
+static PDH_HCOUNTER AddCounter(const wchar_t* path)
+{
+    PDH_HCOUNTER c = nullptr;
+    return PdhAddEnglishCounterW(g_query, path, 0, &c) == ERROR_SUCCESS ? c : nullptr; // missing -> reads 0
+}
+
+// Sum (or max) over all instances of a possibly wildcard counter.
+static double ReadCounter(PDH_HCOUNTER c, bool takeMax)
+{
+    if (!c) return 0;
+    for (int attempt = 0; attempt < 3; attempt++)
+    {
+        DWORD size = g_pdhBufSize, count = 0;
+        PDH_STATUS st = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &size, &count,
+                                                     reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(g_pdhBuf));
+        if (st == (PDH_STATUS)PDH_MORE_DATA)
+        {
+            BYTE* nb = static_cast<BYTE*>(realloc(g_pdhBuf, size));
+            if (!nb) return 0;
+            g_pdhBuf = nb;
+            g_pdhBufSize = size;
+            continue;
+        }
+        if (st != ERROR_SUCCESS) return 0;
+
+        auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(g_pdhBuf);
+        double acc = 0;
+        for (DWORD i = 0; i < count; i++)
+        {
+            DWORD cs = items[i].FmtValue.CStatus;
+            if (cs != PDH_CSTATUS_VALID_DATA && cs != PDH_CSTATUS_NEW_DATA) continue;
+            double v = items[i].FmtValue.doubleValue;
+            acc = takeMax ? (v > acc ? v : acc) : acc + v;
+        }
+        return acc;
+    }
+    return 0;
+}
+
+static uint64_t RegBytes(HKEY k, const wchar_t* name)
+{
+    BYTE data[8] = {};
+    DWORD size = sizeof data, type = 0;
+    if (RegQueryValueExW(k, name, nullptr, &type, data, &size) != ERROR_SUCCESS) return 0;
+    if (size >= 8) { uint64_t v; memcpy(&v, data, 8); return v; }
+    if (size >= 4) { uint32_t v; memcpy(&v, data, 4); return v; }
+    return 0;
+}
+
+// Largest dedicated video memory among display adapters, from the driver's registry entry.
+static uint64_t ReadVramTotal()
+{
+    HKEY root;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+                      0, KEY_READ, &root) != ERROR_SUCCESS)
+        return 0;
+
+    uint64_t best = 0;
+    wchar_t name[256];
+    for (DWORD i = 0;; i++)
+    {
+        DWORD len = _countof(name);
+        if (RegEnumKeyExW(root, i, name, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        HKEY k;
+        if (RegOpenKeyExW(root, name, 0, KEY_READ, &k) != ERROR_SUCCESS) continue; // e.g. "Properties"
+        uint64_t v = RegBytes(k, L"HardwareInformation.qwMemorySize");
+        if (!v) v = RegBytes(k, L"HardwareInformation.MemorySize");
+        if (v > best) best = v;
+        RegCloseKey(k);
+    }
+    RegCloseKey(root);
+    return best;
+}
+
+static bool SamplerInit()
+{
+    if (PdhOpenQueryW(nullptr, 0, &g_query) != ERROR_SUCCESS) return false;
+    g_cCpu       = AddCounter(L"\\Processor Information(_Total)\\% Processor Utility");
+    g_cGpu       = AddCounter(L"\\GPU Engine(*engtype_3D)\\Utilization Percentage");
+    g_cVram      = AddCounter(L"\\GPU Adapter Memory(*)\\Dedicated Usage");
+    g_cNetUp     = AddCounter(L"\\Network Interface(*)\\Bytes Sent/sec");
+    g_cNetDown   = AddCounter(L"\\Network Interface(*)\\Bytes Received/sec");
+    g_cDiskRead  = AddCounter(L"\\PhysicalDisk(_Total)\\Disk Read Bytes/sec");
+    g_cDiskWrite = AddCounter(L"\\PhysicalDisk(_Total)\\Disk Write Bytes/sec");
+    g_vramTotal  = ReadVramTotal();
+    PdhCollectQueryData(g_query); // rate counters need two collections: prime the first
+    return true;
+}
+
+static void SamplerRead(Sample& s)
+{
+    PdhCollectQueryData(g_query);
+
+    MEMORYSTATUSEX m = { sizeof m };
+    double ram = 0;
+    if (GlobalMemoryStatusEx(&m) && m.ullTotalPhys)
+        ram = 100.0 * (double)(m.ullTotalPhys - m.ullAvailPhys) / (double)m.ullTotalPhys;
+
+    double cpu = ReadCounter(g_cCpu, false), gpu = ReadCounter(g_cGpu, false);
+    s.cpu = cpu < 100 ? cpu : 100;
+    s.ram = ram;
+    s.gpu = gpu < 100 ? gpu : 100;
+    s.vramUsed = (uint64_t)ReadCounter(g_cVram, true);
+    s.vramTotal = g_vramTotal;
+    s.netUp = ReadCounter(g_cNetUp, false);
+    s.netDown = ReadCounter(g_cNetDown, false);
+    s.diskRead = ReadCounter(g_cDiskRead, false);
+    s.diskWrite = ReadCounter(g_cDiskWrite, false);
+}
+
+static void SamplerClose()
+{
+    if (g_query) PdhCloseQuery(g_query);
+    g_query = nullptr;
+    free(g_pdhBuf);
+    g_pdhBuf = nullptr;
+    g_pdhBufSize = 0;
+}
+
+// Bar values in icon order (top to bottom). 1 = full; above 1 = past the configured maximum.
+static void Fractions(const Sample& s, const Settings& st, double f[8])
+{
+    f[0] = s.cpu / 100;
+    f[1] = s.ram / 100;
+    f[2] = s.gpu / 100;
+    f[3] = s.VramPercent() / 100;
+    f[4] = s.diskRead / (st.disk * kBytesPerMB);
+    f[5] = s.diskWrite / (st.disk * kBytesPerMB);
+    f[6] = s.netUp / (st.netUp * kBytesPerMB);
+    f[7] = s.netDown / (st.netDown * kBytesPerMB);
+}
+
+// ===================================================================== icon
+// 8 horizontal bars, top to bottom: CPU, RAM, GPU, VRAM, Disk R, Disk W, Net up, Net down.
+// Pairs share a hue (bright / dark). The last 3 columns are a warning zone: the final
+// one is pure red, the two before it blend the bar colour toward red (1/3, 2/3).
+
+static const int kBars = 8;
+static const int kZoneSteps = 3;
+static const uint32_t kBarColors[kBars] = {
+    0x4CD964, 0x1F8F3A, // CPU / RAM      green
+    0xFFB03A, 0xC86A00, // GPU / VRAM     orange
+    0xD08CFF, 0x8A3FD1, // Disk R / W     purple
+    0x5AB8FF, 0x1F6FD0, // Net up / down  blue
+};
+static const uint32_t kRed = 0xFF3030;
+static const uint32_t kTrack = (70u << 24) | 0x808080; // faint, so idle bars stay visible on any taskbar
+
+static uint32_t Blend(uint32_t a, uint32_t b, double t)
+{
+    uint32_t out = 0xFF000000u;
+    for (int sh = 0; sh <= 16; sh += 8)
+    {
+        int x = (a >> sh) & 0xFF, z = (b >> sh) & 0xFF;
+        out |= (uint32_t)lround(x + (z - x) * t) << sh;
+    }
+    return out;
+}
+
+// Fills n*n pixels (0xAARRGGBB, top-down, straight alpha).
+static void Render(const double f[kBars], int n, uint32_t* px)
+{
+    memset(px, 0, (size_t)n * n * 4);
+    int barH = n / kBars > 0 ? n / kBars : 1;
+    int top = (n - barH * kBars) / 2;            // e.g. 20 px -> 2 px bars, 2 px margin top and bottom
+    int step = n / 16 > 0 ? n / 16 : 1;          // warning-zone column width: 1 px at 16, 2 px at 32
+    int zoneStart = n - kZoneSteps * step;
+
+    for (int i = 0; i < kBars; i++)
+    {
+        double v = f[i];
+        if (!(v > 0)) v = 0;
+        if (v > 1) v = 1;
+        int w = (int)lround(v * n);
+        if (w == 0 && v > 0) w = 1; // any activity shows at least 1 px
+
+        uint32_t bar = 0xFF000000u | kBarColors[i];
+        for (int x = 0; x < n; x++)
+        {
+            uint32_t c;
+            if (x >= w) c = kTrack;
+            else if (x < zoneStart) c = bar;
+            else c = Blend(bar, kRed, (double)((x - zoneStart) / step + 1) / kZoneSteps);
+
+            for (int y = top + i * barH; y < top + (i + 1) * barH && y < n; y++)
+                px[y * n + x] = c;
+        }
+    }
+}
+
+static HBITMAP g_bmColor, g_bmMask;
+static uint32_t* g_bits;
+static int g_iconSize;
+
+static HICON MakeIcon(const double f[kBars])
+{
+    int n = GetSystemMetrics(SM_CXSMICON);
+    if (n <= 0) n = 16;
+    if (n > 256) n = 256;
+
+    if (n != g_iconSize)
+    {
+        if (g_bmColor) DeleteObject(g_bmColor);
+        if (g_bmMask) DeleteObject(g_bmMask);
+
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = n;
+        bi.bmiHeader.biHeight = -n; // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        g_bmColor = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&g_bits), nullptr, 0);
+
+        static const BYTE zeros[32 * 256] = {}; // 1-bpp mask, word-aligned rows, up to 256 px
+        g_bmMask = CreateBitmap(n, n, 1, 1, zeros);
+        g_iconSize = n;
+    }
+    if (!g_bmColor || !g_bmMask) return nullptr;
+
+    Render(f, n, g_bits);
+    GdiFlush();
+
+    ICONINFO ii = { TRUE, 0, 0, g_bmMask, g_bmColor };
+    return CreateIconIndirect(&ii); // copies the bitmaps; they are reused next tick
+}
+
+// ===================================================================== tooltip
+
+static void Rate(double bps, wchar_t* out, size_t len)
+{
+    if (bps >= 1e6) _snwprintf_s(out, len, _TRUNCATE, L"%.1f MB/s", bps / 1e6);
+    else _snwprintf_s(out, len, _TRUNCATE, L"%.0f KB/s", bps / 1e3);
+}
+
+static void FormatTooltip(const Sample& s, wchar_t* out, size_t len)
+{
+    const double GiB = 1024.0 * 1024 * 1024; // memory sizes in binary GB, like Task Manager
+    wchar_t vram[48], dr[20], dw[20], nu[20], nd[20];
+    if (s.vramTotal)
+        _snwprintf_s(vram, _TRUNCATE, L"VRAM %.0f%% (%.1f/%.0f GB)", s.VramPercent(), s.vramUsed / GiB, s.vramTotal / GiB);
+    else
+        wcscpy_s(vram, L"VRAM n/a");
+    Rate(s.diskRead, dr, _countof(dr));
+    Rate(s.diskWrite, dw, _countof(dw));
+    Rate(s.netUp, nu, _countof(nu));
+    Rate(s.netDown, nd, _countof(nd));
+    _snwprintf_s(out, len, _TRUNCATE,
+                 L"CPU %.0f%%  RAM %.0f%%\nGPU %.0f%%  %s\nDisk R %s  W %s\nNet ↑%s  ↓%s",
+                 s.cpu, s.ram, s.gpu, vram, dr, dw, nu, nd);
+}
+
+// ===================================================================== settings dialog
+
+static HWND g_wnd, g_dlg;
+static HINSTANCE g_inst;
+
+static void SetNumber(HWND d, int id, double v)
+{
+    wchar_t buf[32];
+    _snwprintf_s(buf, _TRUNCATE, L"%g", v);
+    SetDlgItemTextW(d, id, buf);
+}
+
+static bool GetNumber(HWND d, int id, double* out)
+{
+    wchar_t buf[64];
+    GetDlgItemTextW(d, id, buf, _countof(buf));
+    wchar_t* end = nullptr;
+    double v = wcstod(buf, &end);
+    while (*end == L' ') end++;
+    if (end == buf || *end || !(v > 0) || v > 1e6) return false;
+    *out = v;
+    return true;
+}
+
+static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM)
+{
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+        g_dlg = d;
+        SetNumber(d, IDC_NET_DOWN, g_settings.netDown);
+        SetNumber(d, IDC_NET_UP, g_settings.netUp);
+        SetNumber(d, IDC_DISK, g_settings.disk);
+        SetForegroundWindow(d);
+        return TRUE;
+
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK)
+        {
+            Settings s;
+            if (!GetNumber(d, IDC_NET_DOWN, &s.netDown) || !GetNumber(d, IDC_NET_UP, &s.netUp) ||
+                !GetNumber(d, IDC_DISK, &s.disk))
+            {
+                MessageBoxW(d, L"Please enter numbers greater than 0.", L"PerfTray", MB_OK | MB_ICONWARNING);
+                return TRUE;
+            }
+            g_settings = s;
+            if (!SaveSettings(s))
+                MessageBoxW(d, L"Could not save the settings.", L"PerfTray", MB_OK | MB_ICONWARNING);
+            EndDialog(d, IDOK);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDCANCEL)
+        {
+            EndDialog(d, IDCANCEL);
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
+}
+
+static void ShowSettings()
+{
+    if (g_dlg)
+    {
+        SetForegroundWindow(g_dlg);
+        return;
+    }
+    DialogBoxParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc, 0);
+    g_dlg = nullptr;
+}
+
+// ===================================================================== tray
+
+static const UINT WM_TRAY = WM_APP + 1;
+static UINT g_msgTaskbarCreated;
+static NOTIFYICONDATAW g_nid;
+static HICON g_icon;
+
+static void AddTrayIcon()
+{
+    g_nid.cbSize = sizeof g_nid;
+    g_nid.hWnd = g_wnd;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    g_nid.uCallbackMessage = WM_TRAY;
+    g_nid.hIcon = g_icon;
+    if (!g_nid.szTip[0]) wcscpy_s(g_nid.szTip, L"PerfTray");
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+}
+
+static void Tick()
+{
+    Sample s = {};
+    SamplerRead(s);
+    double f[kBars];
+    Fractions(s, g_settings, f);
+
+    HICON old = g_icon;
+    HICON icon = MakeIcon(f);
+    if (icon)
+    {
+        g_icon = icon;
+        g_nid.hIcon = icon;
+    }
+    FormatTooltip(s, g_nid.szTip, _countof(g_nid.szTip));
+    g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    if (icon && old) DestroyIcon(old);
+}
+
+static void ShowMenu()
+{
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_SETTINGS, L"&Settings...");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_EXIT, L"E&xit");
+    SetMenuDefaultItem(m, ID_SETTINGS, FALSE);
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(g_wnd); // so the menu closes when clicking elsewhere
+    UINT cmd = (UINT)TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, g_wnd, nullptr);
+    PostMessageW(g_wnd, WM_NULL, 0, 0);
+    DestroyMenu(m);
+
+    if (cmd == ID_SETTINGS) ShowSettings();
+    else if (cmd == ID_EXIT)
+    {
+        if (g_dlg) EndDialog(g_dlg, IDCANCEL);
+        DestroyWindow(g_wnd);
+    }
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == g_msgTaskbarCreated && g_msgTaskbarCreated) // Explorer restarted: add the icon again
+    {
+        AddTrayIcon();
+        return 0;
+    }
+    switch (msg)
+    {
+    case WM_TIMER:
+        Tick();
+        return 0;
+    case WM_TRAY:
+        if (LOWORD(lp) == WM_LBUTTONDBLCLK) ShowSettings();
+        else if (LOWORD(lp) == WM_RBUTTONUP) ShowMenu();
+        return 0;
+    case WM_DESTROY:
+        KillTimer(h, 1);
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// ===================================================================== self-test
+// Headless check: a few readings into selftest.txt, plus the icon as enlarged BMPs
+// (one copy on a dark tile, one on a light tile).
+
+static bool WriteTiles(const wchar_t* dir, const wchar_t* name, const double f[kBars], int n, int zoom)
+{
+    uint32_t* src = static_cast<uint32_t*>(malloc((size_t)n * n * 4));
+    if (!src) return false;
+    Render(f, n, src);
+
+    int tile = n * zoom, pad = zoom * 2, half = tile + 2 * pad, W = 2 * half, H = half;
+    uint32_t* out = static_cast<uint32_t*>(malloc((size_t)W * H * 4));
+    if (!out) { free(src); return false; }
+
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+        {
+            int side = x / half;
+            uint32_t bg = side ? 0xEEEEEE : 0x202020;
+            uint32_t c = bg;
+            int lx = x - side * half - pad, ly = y - pad;
+            if (lx >= 0 && lx < tile && ly >= 0 && ly < tile)
+            {
+                uint32_t p = src[(ly / zoom) * n + lx / zoom];
+                uint32_t a = p >> 24;
+                c = 0;
+                for (int sh = 0; sh <= 16; sh += 8)
+                {
+                    uint32_t s = (p >> sh) & 0xFF, b = (bg >> sh) & 0xFF;
+                    c |= ((s * a + b * (255 - a) + 127) / 255) << sh;
+                }
+            }
+            out[y * W + x] = 0xFF000000u | c;
+        }
+
+    wchar_t path[MAX_PATH * 2];
+    _snwprintf_s(path, _TRUNCATE, L"%s\\%s", dir, name);
+    FILE* fp = nullptr;
+    bool ok = false;
+    if (_wfopen_s(&fp, path, L"wb") == 0 && fp)
+    {
+        BITMAPINFOHEADER bh = {};
+        bh.biSize = sizeof bh;
+        bh.biWidth = W;
+        bh.biHeight = -H;
+        bh.biPlanes = 1;
+        bh.biBitCount = 32;
+        bh.biCompression = BI_RGB;
+        BITMAPFILEHEADER bf = {};
+        bf.bfType = 0x4D42;
+        bf.bfOffBits = sizeof bf + sizeof bh;
+        bf.bfSize = bf.bfOffBits + (DWORD)W * H * 4;
+        ok = fwrite(&bf, sizeof bf, 1, fp) == 1 && fwrite(&bh, sizeof bh, 1, fp) == 1 &&
+             fwrite(out, 4, (size_t)W * H, fp) == (size_t)W * H;
+        ok = (fclose(fp) == 0) && ok;
+    }
+    free(out);
+    free(src);
+    return ok;
+}
+
+static int SelfTest(const wchar_t* dir)
+{
+    CreateDirectoryW(dir, nullptr);
+    if (!SamplerInit()) return 1;
+
+    Settings st; // defaults, like the .NET self-test
+    static wchar_t text[4096];
+    size_t used = 0;
+    Sample s = {};
+    for (int i = 0; i < 3; i++)
+    {
+        Sleep(1000);
+        SamplerRead(s);
+        wchar_t tip[128];
+        FormatTooltip(s, tip, _countof(tip));
+        int k = _snwprintf_s(text + used, _countof(text) - used, _TRUNCATE, L"--- sample %d\r\n%s\r\n", i + 1, tip);
+        if (k > 0) used += (size_t)k;
+    }
+    int k = _snwprintf_s(text + used, _countof(text) - used, _TRUNCATE, L"--- small icon size: %d\r\n",
+                         GetSystemMetrics(SM_CXSMICON));
+    if (k > 0) used += (size_t)k;
+
+    char utf8[8192];
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, text, (int)used, utf8, sizeof utf8, nullptr, nullptr);
+    wchar_t path[MAX_PATH * 2];
+    _snwprintf_s(path, _TRUNCATE, L"%s\\selftest.txt", dir);
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, path, L"wb") == 0 && fp)
+    {
+        fwrite(utf8, 1, (size_t)(bytes > 0 ? bytes : 0), fp);
+        fclose(fp);
+    }
+
+    double live[kBars];
+    Fractions(s, st, live);
+    // CPU, RAM, GPU, VRAM, Disk R (1 zone col), Disk W (past max), Net up (2 zone cols), Net down (full)
+    const double demo[kBars] = { 0.25, 0.60, 0.10, 0.35, 0.85, 1.3, 0.94, 1.0 };
+    WriteTiles(dir, L"icon-live-16.bmp", live, 16, 10);
+    WriteTiles(dir, L"icon-demo-16.bmp", demo, 16, 10);
+    WriteTiles(dir, L"icon-demo-20.bmp", demo, 20, 8);
+    WriteTiles(dir, L"icon-demo-24.bmp", demo, 24, 7);
+
+    SamplerClose();
+    return 0;
+}
+
+// ===================================================================== entry
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
+{
+    g_inst = inst;
+
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc >= 3 && !wcscmp(argv[1], L"--selftest"))
+    {
+        int r = SelfTest(argv[2]);
+        LocalFree(argv);
+        return r;
+    }
+    if (argv) LocalFree(argv);
+
+    // Same name as the .NET version: only one PerfTray runs at a time.
+    SetLastError(0);
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\PerfTray.SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
+
+    LoadSettings(g_settings);
+    if (!SamplerInit())
+    {
+        MessageBoxW(nullptr, L"Could not open the performance counters.", L"PerfTray", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW wc = { sizeof wc };
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"PerfTrayWnd";
+    RegisterClassExW(&wc);
+
+    // Hidden, never shown: it only receives tray callbacks, the timer and TaskbarCreated.
+    g_wnd = CreateWindowExW(0, wc.lpszClassName, L"PerfTray", WS_OVERLAPPED, 0, 0, 0, 0,
+                            nullptr, nullptr, inst, nullptr);
+    if (!g_wnd) return 1;
+
+    const double idle[kBars] = {};
+    g_icon = MakeIcon(idle);
+    AddTrayIcon();
+    SetTimer(g_wnd, 1, 1000, nullptr);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    SamplerClose();
+    if (g_icon) DestroyIcon(g_icon);
+    if (g_bmColor) DeleteObject(g_bmColor);
+    if (g_bmMask) DeleteObject(g_bmMask);
+    if (mutex) CloseHandle(mutex);
+    return 0;
+}

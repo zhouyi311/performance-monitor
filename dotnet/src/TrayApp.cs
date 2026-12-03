@@ -26,12 +26,12 @@ namespace PerfTray
             _settings = Settings.Load();
             _sampler = new Sampler();
 
-            var settingsItem = new MenuItem("设置(&S)...", (s, e) => ShowSettings()) { DefaultItem = true };
+            var settingsItem = new MenuItem("&Settings...", (s, e) => ShowSettings()) { DefaultItem = true };
             var menu = new ContextMenu(new[]
             {
                 settingsItem,
                 new MenuItem("-"),
-                new MenuItem("退出(&X)", (s, e) => ExitThread()),
+                new MenuItem("E&xit", (s, e) => ExitThread()),
             });
 
             _tray = new NotifyIcon { ContextMenu = menu, Text = "PerfTray" };
@@ -136,7 +136,7 @@ namespace PerfTray
                     try { _settings.Save(); }
                     catch (Exception ex)
                     {
-                        MessageBox.Show("无法保存设置:\n" + ex.Message, "PerfTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show("Could not save the settings:\n" + ex.Message, "PerfTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
             }

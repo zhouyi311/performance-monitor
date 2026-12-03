@@ -4,7 +4,10 @@ using System.IO;
 
 namespace PerfTray
 {
-    /// <summary>Full-scale values for the bars that have no natural 100%. Units: MB/s (1 MB = 1,000,000 bytes).</summary>
+    /// <summary>
+    /// Full-scale values ("a bar is full at") for the bars that have no natural 100%.
+    /// Units: MB/s (1 MB = 1,000,000 bytes). A reading above it fills the bar.
+    /// </summary>
     internal sealed class Settings
     {
         public const double BytesPerMB = 1000000.0;

@@ -17,16 +17,36 @@ is the tooltip that appears when you hover over the icon.
 - **Always on.** Glance at the corner of the screen to see CPU, RAM, GPU,
   VRAM, disk and network, updated every second. Hover over the icon for exact
   numbers.
-- **Very small.** One 20 KB exe. No installer, no runtime to download, no
-  services, no drivers, no admin rights.
-- **Very light.** Measured on a 16-thread machine: about 0.2% of one core
-  (0.015% of the whole CPU) and about 35 MB of private memory.
+- **Very small.** One exe of 20 to 45 KB. No installer, no runtime to
+  download, no services, no drivers, no admin rights.
+- **Very light.** The C++ version uses about 6 MB of memory and about 0.2% of
+  one CPU core.
 - **Plain.** Classic Windows controls, a 3-line settings file, and no
   network access, telemetry or updater.
 
+## Download
+
+Get the zip from [Releases](https://github.com/zhouyi311/performance-monitor/releases),
+unzip it anywhere and run `PerfTray.exe`. To start it with Windows, put a
+shortcut to it in `shell:startup`.
+
+There are two versions. They look and behave the same and share the same
+settings file. Only one runs at a time.
+
+| | C++ (recommended) | .NET |
+|---|---|---|
+| Zip | `PerfTray-1.0.0-cpp-x64.zip` | `PerfTray-1.0.0-dotnet.zip` |
+| exe size | 44 KB | 20 KB |
+| Memory (private) | about 6 MB | about 35 MB |
+| CPU | about 0.2% of one core | about 0.2% of one core |
+| Needs | Windows 10 or 11, 64-bit | .NET Framework 4.8 (included in Windows 10 and 11) |
+
+Measured on a 16-thread machine with an RTX 3090.
+
 ## The icon
 
-Eight horizontal bars, top to bottom, each 2 px tall at 100% scaling (16×16 icon):
+Eight horizontal bars, top to bottom, each 2 px tall at 100% scaling
+(16×16 icon). They grow from left to right.
 
 | Row | Metric | Colour |
 |---|---|---|
@@ -44,14 +64,16 @@ and the two before it blend the bar's colour toward red, so a bar that is
 nearly full is easy to spot.
 
 CPU, RAM, GPU and VRAM are percentages. Disk and network have no natural
-100%, so they are measured against a maximum you set.
+100%, so you set the speed at which their bars are full. A faster reading
+simply keeps the bar full.
 
 ## Use
 
 - **Hover** over the icon to see the exact numbers.
-- **Double-click** to open the settings: network down, network up and
-  disk maximums in MB/s. Defaults are 12.5 MB/s each way (100 Mbps)
-  and 600 MB/s for disk (SATA III).
+- **Double-click** to open the settings. Under "A bar is full at", enter
+  the speeds in MB/s for network down, network up and disk read/write.
+  The defaults are 12.5 MB/s each way for the network (100 Mbps) and
+  600 MB/s for the disk (SATA III).
 - **Right-click** for Settings and Exit.
 
 Settings are saved to `%APPDATA%\PerfTray\settings.ini`.
@@ -62,15 +84,30 @@ Other system tray icons.
 
 ## Build
 
-Needs the .NET SDK and the .NET Framework 4.8 targeting pack. Visual Studio
-is not required.
+Visual Studio's IDE is not needed for either version.
+
+**C++** (`cpp/`): needs Visual Studio or the Build Tools with the C++ x64
+tools and a Windows SDK. Run:
 
 ```
-dotnet build -c Release
+cpp\build.cmd
 ```
 
-Output: `bin\Release\net48\PerfTray.exe`
+Output: `cpp\build\PerfTray.exe`. The script finds Visual Studio with
+`vswhere`. It links the VC runtime statically and the Universal CRT
+dynamically, which ships with Windows 10 and 11, so no redistributable is
+needed.
 
-`PerfTray.exe --selftest <folder>` takes a few readings without showing
-anything, then writes them to `selftest.txt`. It also saves enlarged PNG
-previews of the icon to the same folder.
+**.NET** (`dotnet/`): needs the .NET SDK and the .NET Framework 4.8
+targeting pack. Run:
+
+```
+dotnet build dotnet\PerfTray.csproj -c Release
+```
+
+Output: `dotnet\bin\Release\net48\PerfTray.exe`
+
+Both versions accept `PerfTray.exe --selftest <folder>`. It takes a few
+readings without showing anything and writes them to `selftest.txt`. It also
+saves enlarged previews of the icon to the same folder: BMP from the C++
+version, PNG from the .NET version.
