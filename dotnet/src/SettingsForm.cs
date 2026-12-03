@@ -8,6 +8,12 @@ namespace PerfTray
     internal sealed class SettingsForm : Form
     {
         private readonly NumericUpDown _down, _up, _disk;
+        private readonly CheckBox _autoStart;
+
+        /// <summary>State of "Start with Windows" when the dialog opened.</summary>
+        public bool AutoStartWhenOpened { get; }
+
+        public bool AutoStartChecked => _autoStart.Checked;
 
         public SettingsForm(Settings s)
         {
@@ -18,7 +24,7 @@ namespace PerfTray
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96F, 96F);
-            ClientSize = new Size(290, 182);
+            ClientSize = new Size(290, 210);
 
             Controls.Add(new Label { Text = "A bar is full at:", Location = new Point(12, 12), AutoSize = true });
 
@@ -33,8 +39,18 @@ namespace PerfTray
                 AutoSize = true,
             });
 
-            var ok = new Button { Text = "OK", Location = new Point(122, 148), Size = new Size(75, 23), DialogResult = DialogResult.OK };
-            var cancel = new Button { Text = "Cancel", Location = new Point(203, 148), Size = new Size(75, 23), DialogResult = DialogResult.Cancel };
+            AutoStartWhenOpened = AutoStart.IsEnabled();
+            _autoStart = new CheckBox
+            {
+                Text = "Start with Windows",
+                Location = new Point(12, 146),
+                AutoSize = true,
+                Checked = AutoStartWhenOpened,
+            };
+            Controls.Add(_autoStart);
+
+            var ok = new Button { Text = "OK", Location = new Point(122, 176), Size = new Size(75, 23), DialogResult = DialogResult.OK };
+            var cancel = new Button { Text = "Cancel", Location = new Point(203, 176), Size = new Size(75, 23), DialogResult = DialogResult.Cancel };
             Controls.Add(ok);
             Controls.Add(cancel);
             AcceptButton = ok;

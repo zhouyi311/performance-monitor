@@ -138,6 +138,16 @@ namespace PerfTray
                     {
                         MessageBox.Show("Could not save the settings:\n" + ex.Message, "PerfTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
+
+                    // Only touch the registry if the box was actually changed.
+                    if (_settingsForm.AutoStartChecked != _settingsForm.AutoStartWhenOpened)
+                    {
+                        try { AutoStart.Set(_settingsForm.AutoStartChecked); }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show("Could not change the Start with Windows setting:\n" + ex.Message, "PerfTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
                 }
             }
             _settingsForm = null;

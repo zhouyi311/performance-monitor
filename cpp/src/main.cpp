@@ -97,6 +97,58 @@ static bool SaveSettings(const Settings& s)
     return fclose(f) == 0;
 }
 
+// ===================================================================== start with Windows
+// A "PerfTray" value under HKCU\...\Run pointing at this exe. Per user, no admin rights,
+// and visible (and switchable) in Task Manager's Startup apps. Shared with the .NET version.
+
+static const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t kRunValue[] = L"PerfTray";
+
+static bool QuotedExePath(wchar_t* out, size_t len)
+{
+    wchar_t exe[MAX_PATH * 2];
+    DWORD n = GetModuleFileNameW(nullptr, exe, _countof(exe));
+    if (n == 0 || n >= _countof(exe)) return false;
+    _snwprintf_s(out, len, _TRUNCATE, L"\"%s\"", exe);
+    return true;
+}
+
+// True only if the entry exists and starts this exe (not another copy or the other version).
+static bool IsAutoStart()
+{
+    wchar_t want[MAX_PATH * 2 + 4], have[MAX_PATH * 2 + 4];
+    if (!QuotedExePath(want, _countof(want))) return false;
+    DWORD size = sizeof have;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, have, &size) != ERROR_SUCCESS)
+        return false;
+    if (!_wcsicmp(have, want)) return true;
+    want[wcslen(want) - 1] = 0; // also accept the unquoted path
+    return !_wcsicmp(have, want + 1);
+}
+
+static bool SetAutoStart(bool on)
+{
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    LSTATUS r;
+    if (on)
+    {
+        wchar_t cmd[MAX_PATH * 2 + 4];
+        r = QuotedExePath(cmd, _countof(cmd))
+                ? RegSetValueExW(k, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd),
+                                 (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)))
+                : ERROR_FILE_NOT_FOUND;
+    }
+    else
+    {
+        r = RegDeleteValueW(k, kRunValue);
+        if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+    }
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
+}
+
 // ===================================================================== sampling
 // CPU / GPU / network / disk through one PDH query (English counter names work on
 // any UI language), RAM through GlobalMemoryStatusEx, total VRAM from the registry.
@@ -374,6 +426,7 @@ static void FormatTooltip(const Sample& s, wchar_t* out, size_t len)
 
 static HWND g_wnd, g_dlg;
 static HINSTANCE g_inst;
+static bool g_autoStartWhenOpened; // the registry is only touched if the box was changed
 
 static void SetNumber(HWND d, int id, double v)
 {
@@ -403,6 +456,8 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM)
         SetNumber(d, IDC_NET_DOWN, g_settings.netDown);
         SetNumber(d, IDC_NET_UP, g_settings.netUp);
         SetNumber(d, IDC_DISK, g_settings.disk);
+        g_autoStartWhenOpened = IsAutoStart();
+        CheckDlgButton(d, IDC_AUTOSTART, g_autoStartWhenOpened ? BST_CHECKED : BST_UNCHECKED);
         SetForegroundWindow(d);
         return TRUE;
 
@@ -419,6 +474,10 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM)
             g_settings = s;
             if (!SaveSettings(s))
                 MessageBoxW(d, L"Could not save the settings.", L"PerfTray", MB_OK | MB_ICONWARNING);
+
+            bool autoStart = IsDlgButtonChecked(d, IDC_AUTOSTART) == BST_CHECKED;
+            if (autoStart != g_autoStartWhenOpened && !SetAutoStart(autoStart))
+                MessageBoxW(d, L"Could not change the Start with Windows setting.", L"PerfTray", MB_OK | MB_ICONWARNING);
             EndDialog(d, IDOK);
             return TRUE;
         }

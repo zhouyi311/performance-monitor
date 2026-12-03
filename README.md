@@ -17,7 +17,7 @@ is the tooltip that appears when you hover over the icon.
 - **Always on.** Glance at the corner of the screen to see CPU, RAM, GPU,
   VRAM, disk and network, updated every second. Hover over the icon for exact
   numbers.
-- **Very small.** One exe of 20 to 45 KB. No installer, no runtime to
+- **Very small.** One exe of 20 to 46 KB. No installer, no runtime to
   download, no services, no drivers, no admin rights.
 - **Very light.** The C++ version uses about 6 MB of memory and about 0.2% of
   one CPU core.
@@ -27,8 +27,8 @@ is the tooltip that appears when you hover over the icon.
 ## Download
 
 Get the zip from [Releases](https://github.com/zhouyi311/performance-monitor/releases),
-unzip it anywhere and run `PerfTray.exe`. To start it with Windows, put a
-shortcut to it in `shell:startup`.
+unzip it anywhere and run `PerfTray.exe`. To have it start with Windows, tick
+**Start with Windows** in its settings.
 
 There are two versions. They look and behave the same and share the same
 settings file. Only one runs at a time.
@@ -36,7 +36,7 @@ settings file. Only one runs at a time.
 | | C++ (recommended) | .NET |
 |---|---|---|
 | Zip | `PerfTray-1.0.0-cpp-x64.zip` | `PerfTray-1.0.0-dotnet.zip` |
-| exe size | 44 KB | 20 KB |
+| exe size | 46 KB | 20 KB |
 | Memory (private) | about 6 MB | about 35 MB |
 | CPU | about 0.2% of one core | about 0.2% of one core |
 | Needs | Windows 10 or 11, 64-bit | .NET Framework 4.8 (included in Windows 10 and 11) |
@@ -57,7 +57,7 @@ differences:
   11. The .NET exe needs .NET Framework 4.8, which is also part of Windows 10
   and 11. Neither needs anything installed.
 - **Changing the code.** The .NET version is C# and Windows Forms, which is
-  easier to read and modify. The C++ version is one `main.cpp` of about 600
+  easier to read and modify. The C++ version is one `main.cpp` of about 750
   lines plus a dialog resource.
 - **Small details.** The .NET settings dialog uses spin boxes for the
   numbers. The C++ dialog uses plain text boxes. The self-test writes PNG
@@ -94,6 +94,11 @@ simply keeps the bar full.
   the speeds in MB/s for network down, network up and disk read/write.
   The defaults are 12.5 MB/s each way for the network (100 Mbps) and
   600 MB/s for the disk (SATA III).
+- **Start with Windows** in the same dialog starts PerfTray when you sign
+  in. It adds a `PerfTray` entry for your user under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which needs no admin
+  rights and also appears in Task Manager under Startup apps. If you move the
+  exe, tick the box again so the entry points to the new location.
 - **Right-click** for Settings and Exit.
 
 Settings are saved to `%APPDATA%\PerfTray\settings.ini`.
@@ -131,3 +136,7 @@ Both versions accept `PerfTray.exe --selftest <folder>`. It takes a few
 readings without showing anything and writes them to `selftest.txt`. It also
 saves enlarged previews of the icon to the same folder: BMP from the C++
 version, PNG from the .NET version.
+
+## License
+
+[MIT](LICENSE)
