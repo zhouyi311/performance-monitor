@@ -1,5 +1,7 @@
 #pragma once
 
+#define IDI_APP      1   // lowest icon ID = the exe's icon in Explorer
+
 #define IDD_SETTINGS 101
 
 #define IDC_NET_DOWN 1001

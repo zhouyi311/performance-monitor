@@ -17,7 +17,7 @@ is the tooltip that appears when you hover over the icon.
 - **Always on.** Glance at the corner of the screen to see CPU, RAM, GPU,
   VRAM, disk and network, updated every second. Hover over the icon for exact
   numbers.
-- **Very small and portable.** One exe of 22 to 46 KB: unzip and run. No
+- **Very small and portable.** One exe of 44 to 68 KB: unzip and run. No
   installer, no runtime to download, no services, no drivers, no admin rights.
 - **Very light.** The C++ version uses about 6 MB of memory and about 0.2% of
   one CPU core.
@@ -40,8 +40,8 @@ settings. Only one runs at a time.
 
 | | C++ (recommended) | .NET |
 |---|---|---|
-| Zip | `PerfTray-1.0.1-cpp-x64.zip` | `PerfTray-1.0.1-dotnet.zip` |
-| exe size | 46 KB | 22 KB |
+| Zip | `PerfTray-1.0.2-cpp-x64.zip` | `PerfTray-1.0.2-dotnet.zip` |
+| exe size | 68 KB | 44 KB |
 | Memory (private) | about 6 MB | about 35 MB |
 | CPU | about 0.2% of one core | about 0.2% of one core |
 | Needs | Windows 10 or 11, 64-bit | .NET Framework 4.8 (included in Windows 10 and 11) |
@@ -148,6 +148,10 @@ Both versions accept `PerfTray.exe --selftest <folder>`. It takes a few
 readings without showing anything and writes them to `selftest.txt`. It also
 saves enlarged previews of the icon to the same folder: BMP from the C++
 version, PNG from the .NET version.
+
+The app icon, `assets\PerfTray.ico`, is the letter P drawn with PerfTray's own
+bars: the red at its right edge is the warning zone. `tools\make-icon.ps1`
+regenerates it.
 
 ## License
 

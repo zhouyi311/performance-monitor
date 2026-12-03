@@ -19,6 +19,7 @@ namespace PerfTray
         public SettingsForm(Settings s, bool firstRun = false)
         {
             Text = "PerfTray Settings";
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); // the exe's own P icon
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;

@@ -15,7 +15,7 @@ if not exist build mkdir build
 
 rem "Hybrid CRT": the VC runtime is linked statically, the Universal CRT dynamically
 rem (ucrtbase.dll ships with Windows 10/11). Small exe, no VC++ redistributable needed.
-rc /nologo /fo build\PerfTray.res src\PerfTray.rc || exit /b 1
+rc /nologo /i ..\assets /fo build\PerfTray.res src\PerfTray.rc || exit /b 1
 cl /nologo /utf-8 /O1 /MT /W4 /DNDEBUG /DUNICODE /D_UNICODE ^
    src\main.cpp build\PerfTray.res /Fo:build\ /Fe:build\PerfTray.exe ^
    /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /OPT:REF /OPT:ICF ^

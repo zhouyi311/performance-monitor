@@ -461,7 +461,15 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg)
     {
     case WM_INITDIALOG:
+    {
         g_dlg = d;
+        // Title bar / taskbar / Alt+Tab icon. LR_SHARED: the system owns and frees them.
+        HICON iconBig = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                          GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED);
+        HICON iconSmall = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+        SendMessageW(d, WM_SETICON, ICON_BIG, (LPARAM)iconBig);
+        SendMessageW(d, WM_SETICON, ICON_SMALL, (LPARAM)iconSmall);
         SetNumber(d, IDC_NET_DOWN, g_settings.netDown);
         SetNumber(d, IDC_NET_UP, g_settings.netUp);
         SetNumber(d, IDC_DISK, g_settings.disk);
@@ -469,6 +477,7 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         CheckDlgButton(d, IDC_AUTOSTART, (lp || g_autoStartWhenOpened) ? BST_CHECKED : BST_UNCHECKED);
         SetForegroundWindow(d);
         return TRUE;
+    }
 
     case WM_COMMAND:
         // No Cancel: OK, the close box and Esc (IDCANCEL) all save.
