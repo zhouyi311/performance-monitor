@@ -3,8 +3,26 @@
 A tiny Windows performance monitor that lives only in the system tray.
 No window, no dashboard: the tray icon itself is the display.
 
-- .NET Framework 4.8, which ships with Windows 10 and 11, so nothing to install
-- One ~20 KB exe, about 28 MB of memory, updates once per second
+| Idle | Under load |
+|---|---|
+| ![PerfTray idle](docs/tray-idle.png) | ![PerfTray under CPU, RAM and GPU load](docs/tray-load.png) |
+
+The icon is the small square of coloured bars in the tray. The text above it
+is the tooltip that appears when you hover over the icon.
+
+## Why
+
+- **Takes up one tray icon.** No window, no widget, no gadget, and no taskbar
+  button. Nothing sits on top of your other windows.
+- **Always on.** Glance at the corner of the screen to see CPU, RAM, GPU,
+  VRAM, disk and network, updated every second. Hover over the icon for exact
+  numbers.
+- **Very small.** One 20 KB exe. No installer, no runtime to download, no
+  services, no drivers, no admin rights.
+- **Very light.** Measured on a 16-thread machine: about 0.2% of one core
+  (0.015% of the whole CPU) and about 35 MB of private memory.
+- **Plain.** Classic Windows controls, a 3-line settings file, and no
+  network access, telemetry or updater.
 
 ## The icon
 
