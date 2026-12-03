@@ -55,8 +55,8 @@ namespace PerfTray
             File.WriteAllText(Path.Combine(outDir, "selftest.txt"), log.ToString(), Encoding.UTF8);
 
             double[] live = TrayApp.Fractions(last, settings);
-            // CPU, RAM, GPU, VRAM, Disk R, Disk W (past max -> red tip), Net up, Net down (exactly full -> red tip)
-            double[] demo = { 0.25, 0.60, 0.10, 0.35, 0.45, 1.3, 0.05, 1.0 };
+            // CPU, RAM, GPU, VRAM, Disk R (1 zone col), Disk W (past max), Net up (2 zone cols), Net down (full)
+            double[] demo = { 0.25, 0.60, 0.10, 0.35, 0.85, 1.3, 0.94, 1.0 };
 
             SavePng(BarIcon.Render(live, 16), Path.Combine(outDir, "icon-live-16.png"), 10);
             SavePng(BarIcon.Render(demo, 16), Path.Combine(outDir, "icon-demo-16.png"), 10);
@@ -67,16 +67,21 @@ namespace PerfTray
 
         private static void SavePng(Bitmap bmp, string path, int zoom)
         {
+            // Two whole copies side by side: one on a dark taskbar colour, one on a light one.
+            int tile = bmp.Width * zoom, pad = zoom * 2;
             using (bmp)
-            using (var big = new Bitmap(bmp.Width * zoom, bmp.Height * zoom, PixelFormat.Format32bppArgb))
+            using (var big = new Bitmap(2 * (tile + 2 * pad), tile + 2 * pad, PixelFormat.Format32bppArgb))
             using (var g = Graphics.FromImage(big))
+            using (var dark = new SolidBrush(Color.FromArgb(0x20, 0x20, 0x20)))
+            using (var light = new SolidBrush(Color.FromArgb(0xEE, 0xEE, 0xEE)))
             {
-                // Grey checkerboard-free backdrop: half dark taskbar, half light taskbar.
-                g.FillRectangle(Brushes.Black, 0, 0, big.Width / 2, big.Height);
-                g.FillRectangle(Brushes.White, big.Width / 2, 0, big.Width - big.Width / 2, big.Height);
+                int half = tile + 2 * pad;
+                g.FillRectangle(dark, 0, 0, half, big.Height);
+                g.FillRectangle(light, half, 0, half, big.Height);
                 g.InterpolationMode = InterpolationMode.NearestNeighbor;
                 g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.DrawImage(bmp, new Rectangle(0, 0, big.Width, big.Height));
+                g.DrawImage(bmp, new Rectangle(pad, pad, tile, tile));
+                g.DrawImage(bmp, new Rectangle(half + pad, pad, tile, tile));
                 big.Save(path, ImageFormat.Png);
             }
         }
