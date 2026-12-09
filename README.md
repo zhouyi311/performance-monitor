@@ -79,6 +79,13 @@ simply keeps the bar full.
   first core. The flyout updates while it is open and closes when you click
   anywhere else, press Esc or click the icon again. While it is closed,
   per-thread data is not read at all.
+- **Pin** and **On top**, in the flyout's title bar, are grey when off and
+  white bold when on. Pin keeps the flyout open when you click elsewhere and
+  lets you drag it by its title bar to anywhere on the screen. On top keeps a
+  pinned flyout above other windows. A pinned flyout still closes with Esc or
+  a click on the tray icon. PerfTray remembers both toggles and where you
+  left the flyout, and a flyout that was pinned and open when PerfTray exited
+  opens again the next time it starts.
 - **Right-click** for Settings and Exit.
 
 The settings:
@@ -97,8 +104,10 @@ The settings:
 There is no Cancel: closing the settings in any way saves them.
 
 Settings are saved in the registry under `HKCU\Software\PerfTray` as the
-values `UpdateSeconds`, `NetDownMax`, `NetUpMax` and `DiskMax`. If that key is
-missing, PerfTray treats the start as its first run and opens the settings.
+values `UpdateSeconds`, `NetDownMax`, `NetUpMax` and `DiskMax`. The flyout's
+state is kept next to them as `FlyoutPinned`, `FlyoutOnTop`, `FlyoutOpen`,
+`FlyoutX` and `FlyoutY`. If there are no saved settings, PerfTray treats the
+start as its first run and opens the settings.
 
 To remove PerfTray completely, untick Start with Windows, exit it, delete
 `HKCU\Software\PerfTray` and delete the exe.

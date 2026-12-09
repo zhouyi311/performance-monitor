@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <windowsx.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <stdint.h>
@@ -667,27 +668,88 @@ static void ShowSettings(bool firstRun = false)
 }
 
 // ===================================================================== flyout
-// Single click on the tray icon: a small borderless panel next to the icon, like the
-// Windows volume or network flyouts. It closes when it loses focus, on Esc, or when the
-// icon is clicked again. Plain bars on a dark panel; no warning zone. In each bar the
-// label sits on the left and the value on the right.
+// Single click on the tray icon: a small dark panel next to the icon, like the Windows
+// volume or network flyouts. It closes when it loses focus, on Esc, or when the icon is
+// clicked again. Its title bar holds two toggles, grey when off and white bold when on:
+//   Pin     keeps it open: it no longer closes on losing focus and can be dragged by the
+//           title bar. Esc or a click on the tray icon still closes it.
+//   On top  keeps a pinned flyout above other windows.
+// Both toggles, the position, and whether a pinned flyout is open are remembered; a
+// flyout that was pinned and open when PerfTray exited opens again at start.
+// Body: plain bars, label left and value right, no warning zone.
 //
 //   CPU (total)                  1 bar
-//   cores                        4 per row
+//   threads                      4 per row
 //   RAM / GPU / VRAM             1 bar each
 //   Disk read | Disk write       2 per row
 //   Net up    | Net down         2 per row
 
 static HWND g_flyout;
-static HFONT g_font;
+static HFONT g_font, g_fontBold;
 static Sample g_last;               // latest reading, drawn by the flyout
 static ULONGLONG g_flyoutHiddenAt;  // to tell "click that closed it" from "click to open"
+
+static bool g_pinned, g_onTop;
+static bool g_flyoutWasOpen;        // read at start: pinned and open when PerfTray last exited
+static bool g_hasFlyoutPos;
+static POINT g_flyoutPos;           // top-left of a pinned flyout, screen coordinates
+static RECT g_rcPin, g_rcOnTop;     // title-bar toggles, client coordinates (set by the layout)
+static int g_titleH;
+enum { kHoverNone, kHoverOnTop, kHoverPin };
+static int g_hover;
 
 // Dark panel colours.
 static const COLORREF kPanelBg = RGB(0x20, 0x20, 0x20);
 static const COLORREF kCellFrame = RGB(0x3C, 0x3C, 0x3C);
 static const COLORREF kCellTrack = RGB(0x2B, 0x2B, 0x2B);
 static const COLORREF kCellText = RGB(0xE8, 0xE8, 0xE8);
+static const COLORREF kTitleText = RGB(0xC8, 0xC8, 0xC8);
+static const COLORREF kToggleOff = RGB(0x80, 0x80, 0x80);
+static const COLORREF kToggleOn = RGB(0xFF, 0xFF, 0xFF);
+static const COLORREF kToggleHover = RGB(0x33, 0x33, 0x33);
+static const COLORREF kSeparator = RGB(0x55, 0x55, 0x55);
+
+// 11 x 11 pixel icons, '#' = one dot, drawn at a whole-number scale so they stay crisp.
+static const int kIconSize = 11;
+static const char* const kIconPin[kIconSize] = {
+    "...........",
+    "....###....",
+    "....#.#....",
+    "...#...#...",
+    "...#...#...",
+    "..#######..",
+    ".....#.....",
+    ".....#.....",
+    ".....#.....",
+    ".....#.....",
+    "...........",
+};
+static const char* const kIconPinned[kIconSize] = { // filled head
+    "...........",
+    "....###....",
+    "....###....",
+    "...#####...",
+    "...#####...",
+    "..#######..",
+    ".....#.....",
+    ".....#.....",
+    ".....#.....",
+    ".....#.....",
+    "...........",
+};
+static const char* const kIconOnTop[kIconSize] = { // arrow up to a bar
+    ".#########.",
+    "...........",
+    ".....#.....",
+    "....###....",
+    "...#.#.#...",
+    "..#..#..#..",
+    ".....#.....",
+    ".....#.....",
+    ".....#.....",
+    ".....#.....",
+    "...........",
+};
 
 static COLORREF FillColor(uint32_t rgb)
 {
@@ -699,6 +761,19 @@ static void FillSolid(HDC hdc, const RECT& r, COLORREF c)
 {
     HBRUSH b = CreateSolidBrush(c);
     FillRect(hdc, &r, b);
+    DeleteObject(b);
+}
+
+static void DrawPixelIcon(HDC hdc, const char* const rows[], int x, int y, int scale, COLORREF c)
+{
+    HBRUSH b = CreateSolidBrush(c);
+    for (int r = 0; r < kIconSize; r++)
+        for (int col = 0; col < kIconSize; col++)
+            if (rows[r][col] == '#')
+            {
+                RECT d = { x + col * scale, y + r * scale, x + (col + 1) * scale, y + (r + 1) * scale };
+                FillRect(hdc, &d, b);
+            }
     DeleteObject(b);
 }
 
@@ -733,6 +808,57 @@ static void DrawCell(HDC hdc, RECT r, double frac, uint32_t rgb, const wchar_t* 
     DrawBar(hdc, r, frac, rgb, label, value, textPad);
 }
 
+// Title bar: "PerfTray" on the left, [On top] | [Pin] on the right, then a 1 px line.
+// Also sets g_titleH, g_rcOnTop and g_rcPin for hit-testing.
+static void TitleBar(HDC hdc, bool draw, int dpi, int W, int pad, int gap, int rowH)
+{
+    const int scale = (dpi + 48) / 96 > 0 ? (dpi + 48) / 96 : 1; // nearest whole multiple of 100%
+    const int iconPx = kIconSize * scale, iconGap = MulDiv(4, dpi, 96), btnPad = MulDiv(5, dpi, 96);
+    const int sepPad = MulDiv(2, dpi, 96);
+    g_titleH = rowH + 2 * gap;
+
+    // Measured in bold, so a toggle keeps its size when it switches on.
+    SIZE pinSz, topSz, sepSz;
+    HGDIOBJ prev = SelectObject(hdc, g_fontBold);
+    GetTextExtentPoint32W(hdc, L"Pin", 3, &pinSz);
+    GetTextExtentPoint32W(hdc, L"On top", 6, &topSz);
+    SelectObject(hdc, prev);
+    GetTextExtentPoint32W(hdc, L"|", 1, &sepSz);
+
+    const int top = gap, bottom = g_titleH - gap;
+    int right = W - pad + btnPad; // the text lines up with the bars; the hover box may overhang
+    g_rcPin = { right - (2 * btnPad + iconPx + iconGap + pinSz.cx), top, right, bottom };
+    const int sepRight = g_rcPin.left - sepPad, sepLeft = sepRight - sepSz.cx;
+    right = sepLeft - sepPad;
+    g_rcOnTop = { right - (2 * btnPad + iconPx + iconGap + topSz.cx), top, right, bottom };
+    if (!draw) return;
+
+    SetBkMode(hdc, TRANSPARENT);
+    const UINT fmt = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+    RECT t = { pad, 0, g_rcOnTop.left, g_titleH };
+    SetTextColor(hdc, kTitleText);
+    DrawTextW(hdc, L"PerfTray", -1, &t, DT_LEFT | fmt);
+    RECT sr = { sepLeft, 0, sepRight, g_titleH };
+    SetTextColor(hdc, kSeparator);
+    DrawTextW(hdc, L"|", -1, &sr, DT_CENTER | fmt);
+
+    auto toggle = [&](const RECT& r, bool on, bool hover, const char* const* icon, const wchar_t* text) {
+        if (hover) FillSolid(hdc, r, kToggleHover);
+        COLORREF c = on ? kToggleOn : kToggleOff;
+        int ix = r.left + btnPad, iy = (r.top + r.bottom - iconPx) / 2;
+        DrawPixelIcon(hdc, icon, ix, iy, scale, c);
+        RECT tr = { ix + iconPx + iconGap, r.top, r.right, r.bottom };
+        HGDIOBJ p = SelectObject(hdc, on ? g_fontBold : g_font);
+        SetTextColor(hdc, c);
+        DrawTextW(hdc, text, -1, &tr, DT_LEFT | fmt);
+        SelectObject(hdc, p);
+    };
+    toggle(g_rcOnTop, g_onTop, g_hover == kHoverOnTop, kIconOnTop, L"On top");
+    toggle(g_rcPin, g_pinned, g_hover == kHoverPin, g_pinned ? kIconPinned : kIconPin, L"Pin");
+
+    RECT line = { 0, g_titleH - 1, W, g_titleH };
+    FillSolid(hdc, line, kCellFrame);
+}
 
 // Lays out (and, with draw, paints) the flyout into hdc, which has g_font selected.
 // Returns the client height; *width gets the client width.
@@ -746,12 +872,14 @@ static int FlyoutLayout(HDC hdc, bool draw, int* width)
     const int W = MulDiv(320, dpi, 96), inner = W - 2 * pad;
     *width = W;
 
+    TitleBar(hdc, draw, dpi, W, pad, gap, rowH);
+
     const Sample& s = g_last;
     double f[kBars];
     Fractions(s, g_settings, f);
     const double GiB = 1024.0 * 1024 * 1024;
     wchar_t label[32], value[64];
-    int y = pad;
+    int y = g_titleH + pad;
 
     auto row = [&](int cols, int col, double frac, uint32_t rgb) {
         if (!draw) return;
@@ -815,11 +943,65 @@ static int FlyoutLayout(HDC hdc, bool draw, int* width)
     return y;
 }
 
+// ---- remembered state (HKCU\Software\PerfTray, REG_DWORD) ----
+
+static bool ReadDword(const wchar_t* name, DWORD* v)
+{
+    DWORD size = sizeof *v;
+    return RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, name, RRF_RT_REG_DWORD, nullptr, v, &size) == ERROR_SUCCESS;
+}
+
+static void WriteDword(const wchar_t* name, DWORD v)
+{
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return;
+    RegSetValueExW(k, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof v);
+    RegCloseKey(k);
+}
+
+static void LoadFlyoutState()
+{
+    DWORD v, x, y;
+    if (ReadDword(L"FlyoutPinned", &v)) g_pinned = v != 0;
+    if (ReadDword(L"FlyoutOnTop", &v)) g_onTop = v != 0;
+    if (ReadDword(L"FlyoutOpen", &v)) g_flyoutWasOpen = v != 0;
+    if (ReadDword(L"FlyoutX", &x) && ReadDword(L"FlyoutY", &y))
+    {
+        g_flyoutPos = { (LONG)(int)x, (LONG)(int)y }; // may be negative on multi-monitor setups
+        g_hasFlyoutPos = true;
+    }
+}
+
+static void SaveFlyoutState()
+{
+    WriteDword(L"FlyoutPinned", g_pinned);
+    WriteDword(L"FlyoutOnTop", g_onTop);
+    WriteDword(L"FlyoutOpen", g_pinned && IsWindowVisible(g_flyout));
+}
+
+static void SaveFlyoutPos()
+{
+    RECT r;
+    GetWindowRect(g_flyout, &r);
+    g_flyoutPos = { r.left, r.top };
+    g_hasFlyoutPos = true;
+    WriteDword(L"FlyoutX", (DWORD)r.left);
+    WriteDword(L"FlyoutY", (DWORD)r.top);
+}
+
+// ---- showing, hiding, toggles ----
+
+// Unpinned it floats above everything while open; pinned it follows "On top".
+static HWND FlyoutZOrder() { return (!g_pinned || g_onTop) ? HWND_TOPMOST : HWND_NOTOPMOST; }
+
 static void HideFlyout()
 {
     if (!IsWindowVisible(g_flyout)) return;
     ShowWindow(g_flyout, SW_HIDE);
     g_flyoutHiddenAt = GetTickCount64();
+    g_hover = kHoverNone;
+    SaveFlyoutState();
 }
 
 static void ShowFlyout()
@@ -838,36 +1020,50 @@ static void ShowFlyout()
     RECT wr = { 0, 0, cw, ch };
     AdjustWindowRectEx(&wr, style, FALSE, exStyle);
     int w = wr.right - wr.left, h = wr.bottom - wr.top;
-
-    // Anchor at the tray icon (or the cursor if the shell can't say where it is).
-    NOTIFYICONIDENTIFIER id = { sizeof id };
-    id.hWnd = g_wnd;
-    id.uID = 1;
-    RECT ir;
-    if (FAILED(Shell_NotifyIconGetRect(&id, &ir)))
-    {
-        POINT pt;
-        GetCursorPos(&pt);
-        ir = { pt.x, pt.y, pt.x + 1, pt.y + 1 };
-    }
+    int x, y;
     MONITORINFO mi = { sizeof mi };
-    GetMonitorInfoW(MonitorFromRect(&ir, MONITOR_DEFAULTTONEAREST), &mi);
-    const RECT& wa = mi.rcWork; // the screen minus the taskbar
 
-    int x = (ir.left + ir.right) / 2 - w / 2, y = (ir.top + ir.bottom) / 2 - h / 2;
-    if (ir.top >= wa.bottom) y = wa.bottom - h - margin;        // taskbar at the bottom
-    else if (ir.bottom <= wa.top) y = wa.top + margin;          // at the top
-    else if (ir.left >= wa.right) x = wa.right - w - margin;    // on the right
-    else if (ir.right <= wa.left) x = wa.left + margin;         // on the left
-    else y = wa.bottom - h - margin;                            // e.g. in the overflow panel
+    if (g_pinned && g_hasFlyoutPos)
+    {
+        // Where it was left, kept on a screen that still exists.
+        x = g_flyoutPos.x;
+        y = g_flyoutPos.y;
+        GetMonitorInfoW(MonitorFromPoint(g_flyoutPos, MONITOR_DEFAULTTONEAREST), &mi);
+        margin = 0;
+    }
+    else
+    {
+        // Anchor at the tray icon (or the cursor if the shell can't say where it is).
+        NOTIFYICONIDENTIFIER id = { sizeof id };
+        id.hWnd = g_wnd;
+        id.uID = 1;
+        RECT ir;
+        if (FAILED(Shell_NotifyIconGetRect(&id, &ir)))
+        {
+            POINT pt;
+            GetCursorPos(&pt);
+            ir = { pt.x, pt.y, pt.x + 1, pt.y + 1 };
+        }
+        GetMonitorInfoW(MonitorFromRect(&ir, MONITOR_DEFAULTTONEAREST), &mi);
+        const RECT& wa = mi.rcWork; // the screen minus the taskbar
+        x = (ir.left + ir.right) / 2 - w / 2;
+        y = (ir.top + ir.bottom) / 2 - h / 2;
+        if (ir.top >= wa.bottom) y = wa.bottom - h - margin;        // taskbar at the bottom
+        else if (ir.bottom <= wa.top) y = wa.top + margin;          // at the top
+        else if (ir.left >= wa.right) x = wa.right - w - margin;    // on the right
+        else if (ir.right <= wa.left) x = wa.left + margin;         // on the left
+        else y = wa.bottom - h - margin;                            // e.g. in the overflow panel
+    }
+    const RECT& wa = mi.rcWork;
     if (x > wa.right - w - margin) x = wa.right - w - margin;
     if (x < wa.left + margin) x = wa.left + margin;
     if (y > wa.bottom - h - margin) y = wa.bottom - h - margin;
     if (y < wa.top + margin) y = wa.top + margin;
 
-    SetWindowPos(g_flyout, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    SetWindowPos(g_flyout, FlyoutZOrder(), x, y, w, h, SWP_SHOWWINDOW);
     SetForegroundWindow(g_flyout); // so clicking anywhere else deactivates (and closes) it
     InvalidateRect(g_flyout, nullptr, FALSE);
+    SaveFlyoutState();
 }
 
 static void ToggleFlyout()
@@ -877,10 +1073,34 @@ static void ToggleFlyout()
         HideFlyout();
         return;
     }
-    // Clicking the icon while the flyout is open first deactivates (closes) it;
+    // Clicking the icon while an unpinned flyout is open first deactivates (closes) it;
     // that same click must not open it again.
     if (GetTickCount64() - g_flyoutHiddenAt < 400) return;
     ShowFlyout();
+}
+
+static void TogglePin()
+{
+    g_pinned = !g_pinned;
+    if (g_pinned) SaveFlyoutPos(); // reopen where it is now, until it is dragged elsewhere
+    SetWindowPos(g_flyout, FlyoutZOrder(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SaveFlyoutState();
+    InvalidateRect(g_flyout, nullptr, FALSE);
+}
+
+static void ToggleOnTop()
+{
+    g_onTop = !g_onTop;
+    SetWindowPos(g_flyout, FlyoutZOrder(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SaveFlyoutState();
+    InvalidateRect(g_flyout, nullptr, FALSE);
+}
+
+static int HoverAt(POINT pt)
+{
+    if (PtInRect(&g_rcPin, pt)) return kHoverPin;
+    if (PtInRect(&g_rcOnTop, pt)) return kHoverOnTop;
+    return kHoverNone;
 }
 
 static LRESULT CALLBACK FlyoutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -888,10 +1108,55 @@ static LRESULT CALLBACK FlyoutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg)
     {
     case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE) HideFlyout();
+        if (LOWORD(wp) == WA_INACTIVE && !g_pinned) HideFlyout();
         break;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) HideFlyout();
+        return 0;
+    case WM_NCHITTEST:
+    {
+        // Pinned: the title bar (outside the toggles) drags the window.
+        LRESULT hit = DefWindowProcW(h, msg, wp, lp);
+        if (hit == HTCLIENT && g_pinned)
+        {
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            ScreenToClient(h, &pt);
+            if (pt.y < g_titleH && HoverAt(pt) == kHoverNone) return HTCAPTION;
+        }
+        return hit;
+    }
+    case WM_NCLBUTTONDBLCLK:
+        return 0; // no maximize from double-clicking the title bar
+    case WM_EXITSIZEMOVE:
+        SaveFlyoutPos();
+        return 0;
+    case WM_LBUTTONDOWN:
+    {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int hit = HoverAt(pt);
+        if (hit == kHoverPin) TogglePin();
+        else if (hit == kHoverOnTop) ToggleOnTop();
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+    {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int hv = HoverAt(pt);
+        if (hv != g_hover)
+        {
+            g_hover = hv;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, h, 0 };
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_hover != kHoverNone)
+        {
+            g_hover = kHoverNone;
+            InvalidateRect(h, nullptr, FALSE);
+        }
         return 0;
     case WM_ERASEBKGND:
         return 1; // painted in full by WM_PAINT
@@ -918,6 +1183,28 @@ static LRESULT CALLBACK FlyoutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     }
     return DefWindowProcW(h, msg, wp, lp);
+}
+
+// UI font (the system's) and its bold version, for the flyout.
+static void CreateFonts()
+{
+    NONCLIENTMETRICSW ncm = { sizeof ncm };
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0))
+    {
+        g_font = CreateFontIndirectW(&ncm.lfMessageFont);
+        LOGFONTW bold = ncm.lfMessageFont;
+        bold.lfWeight = FW_BOLD;
+        g_fontBold = CreateFontIndirectW(&bold);
+    }
+    if (!g_font) g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!g_fontBold) g_fontBold = g_font;
+}
+
+static void DeleteFonts()
+{
+    if (g_fontBold && g_fontBold != g_font) DeleteObject(g_fontBold);
+    if (g_font) DeleteObject(g_font); // a no-op for the stock fallback font
+    g_font = g_fontBold = nullptr;
 }
 
 // ===================================================================== tray
@@ -1082,8 +1369,8 @@ static bool WriteTiles(const wchar_t* dir, const wchar_t* name, const double f[k
     return ok;
 }
 
-// The flyout as it would look with the latest reading, into flyout.bmp.
-static bool WriteFlyout(const wchar_t* dir)
+// The flyout as it would look with the latest reading.
+static bool WriteFlyout(const wchar_t* dir, const wchar_t* name)
 {
     HDC sdc = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(sdc);
@@ -1109,7 +1396,7 @@ static bool WriteFlyout(const wchar_t* dir)
         FlyoutLayout(mem, true, &w);
         GdiFlush();
         for (int i = 0; i < w * h; i++) bits[i] |= 0xFF000000u; // GDI leaves alpha at 0
-        ok = WriteBmp(dir, L"flyout.bmp", bits, w, h);
+        ok = WriteBmp(dir, name, bits, w, h);
         SelectObject(mem, oldBmp);
         DeleteObject(bmp);
     }
@@ -1162,13 +1449,13 @@ static int SelfTest(const wchar_t* dir)
     WriteTiles(dir, L"icon-demo-20.bmp", demo, 20, 8);
     WriteTiles(dir, L"icon-demo-24.bmp", demo, 24, 7);
 
-    NONCLIENTMETRICSW ncm = { sizeof ncm };
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0)) g_font = CreateFontIndirectW(&ncm.lfMessageFont);
-    if (!g_font) g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    CreateFonts();
     g_last = s;
     ReadCores();
-    WriteFlyout(dir);
-    DeleteObject(g_font);
+    WriteFlyout(dir, L"flyout.bmp");
+    g_pinned = g_onTop = true; // the title bar with both toggles on
+    WriteFlyout(dir, L"flyout-pinned.bmp");
+    DeleteFonts();
 
     SamplerClose();
     return 0;
@@ -1222,10 +1509,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     if (!g_wnd) return 1;
 
     // Flyout: owned by the hidden window, kept hidden until the icon is clicked.
-    NONCLIENTMETRICSW ncm = { sizeof ncm };
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0))
-        g_font = CreateFontIndirectW(&ncm.lfMessageFont); // the system's UI font
-    if (!g_font) g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    CreateFonts();
+    LoadFlyoutState();
 
     WNDCLASSEXW fc = { sizeof fc };
     fc.lpfnWndProc = FlyoutProc;
@@ -1244,6 +1529,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     // Start-up check: no saved settings yet -> open the settings once the message loop runs.
     if (!SettingsSaved()) PostMessageW(g_wnd, WM_FIRST_RUN, 0, 0);
 
+    // A flyout that was pinned and open when PerfTray last exited comes back.
+    if (g_pinned && g_flyoutWasOpen) ShowFlyout();
+
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
@@ -1255,7 +1543,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     if (g_icon) DestroyIcon(g_icon);
     if (g_bmColor) DeleteObject(g_bmColor);
     if (g_bmMask) DeleteObject(g_bmMask);
-    if (g_font) DeleteObject(g_font); // a no-op for the stock fallback font
+    DeleteFonts();
     if (mutex) CloseHandle(mutex);
     return 0;
 }
