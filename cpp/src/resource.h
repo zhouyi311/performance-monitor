@@ -8,6 +8,7 @@
 #define IDC_NET_UP   1002
 #define IDC_DISK     1003
 #define IDC_AUTOSTART 1004
+#define IDC_INTERVAL 1005
 
 #define ID_SETTINGS  40001
 #define ID_EXIT      40002

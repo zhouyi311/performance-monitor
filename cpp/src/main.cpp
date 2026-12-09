@@ -1,5 +1,6 @@
 // PerfTray, C++ / Win32 version.
-// Same icon, tooltip, menu, settings dialog and saved settings as the .NET version.
+// Same icon, tooltip, menu, settings dialog and saved settings as the .NET version (frozen at
+// 1.0.2), plus the click flyout with per-core CPU and the update-interval setting.
 
 #ifndef UNICODE
 #define UNICODE
@@ -39,9 +40,17 @@ struct Settings
     double netDown = 12.5; // 100 Mbps
     double netUp = 12.5;   // 100 Mbps
     double disk = 600;     // SATA III
+    double interval = 1;   // seconds between updates
 };
 
+static const double kMinInterval = 0.5, kMaxInterval = 10;
 static const double kBytesPerMB = 1000000.0;
+
+static UINT IntervalMs(const Settings& s)
+{
+    double v = s.interval < kMinInterval ? kMinInterval : (s.interval > kMaxInterval ? kMaxInterval : s.interval);
+    return (UINT)lround(v * 1000);
+}
 static const wchar_t kSettingsKey[] = L"Software\\PerfTray";
 static Settings g_settings;
 
@@ -72,6 +81,8 @@ static void LoadSettings(Settings& s)
     ReadNumber(k, L"NetDownMax", &s.netDown); // a missing or bad value keeps the default
     ReadNumber(k, L"NetUpMax", &s.netUp);
     ReadNumber(k, L"DiskMax", &s.disk);
+    double v;
+    if (ReadNumber(k, L"UpdateSeconds", &v) && v >= kMinInterval && v <= kMaxInterval) s.interval = v;
     RegCloseKey(k);
 }
 
@@ -91,7 +102,7 @@ static bool SaveSettings(const Settings& s)
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
         return false;
     bool ok = WriteNumber(k, L"NetDownMax", s.netDown) && WriteNumber(k, L"NetUpMax", s.netUp) &&
-              WriteNumber(k, L"DiskMax", s.disk);
+              WriteNumber(k, L"DiskMax", s.disk) && WriteNumber(k, L"UpdateSeconds", s.interval);
     RegCloseKey(k);
     return ok;
 }
@@ -164,6 +175,7 @@ static void FollowAutoStart()
 struct Sample
 {
     double cpu, ram, gpu;           // %
+    uint64_t ramUsed, ramTotal;     // bytes
     uint64_t vramUsed, vramTotal;   // bytes
     double netUp, netDown;          // bytes/s
     double diskRead, diskWrite;     // bytes/s
@@ -172,7 +184,7 @@ struct Sample
 };
 
 static PDH_HQUERY g_query;
-static PDH_HCOUNTER g_cCpu, g_cGpu, g_cVram, g_cNetUp, g_cNetDown, g_cDiskRead, g_cDiskWrite;
+static PDH_HCOUNTER g_cCpu, g_cCores, g_cGpu, g_cVram, g_cNetUp, g_cNetDown, g_cDiskRead, g_cDiskWrite;
 static BYTE* g_pdhBuf;       // reused between reads, grows to the largest instance list
 static DWORD g_pdhBufSize;
 static uint64_t g_vramTotal;
@@ -183,37 +195,164 @@ static PDH_HCOUNTER AddCounter(const wchar_t* path)
     return PdhAddEnglishCounterW(g_query, path, 0, &c) == ERROR_SUCCESS ? c : nullptr; // missing -> reads 0
 }
 
-// Sum (or max) over all instances of a possibly wildcard counter.
-static double ReadCounter(PDH_HCOUNTER c, bool takeMax)
+// Formats every instance of a (possibly wildcard) counter into g_pdhBuf.
+static PDH_FMT_COUNTERVALUE_ITEM_W* FetchArray(PDH_HCOUNTER c, DWORD* count)
 {
-    if (!c) return 0;
+    *count = 0;
+    if (!c) return nullptr;
     for (int attempt = 0; attempt < 3; attempt++)
     {
-        DWORD size = g_pdhBufSize, count = 0;
-        PDH_STATUS st = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &size, &count,
+        DWORD size = g_pdhBufSize;
+        PDH_STATUS st = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &size, count,
                                                      reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(g_pdhBuf));
         if (st == (PDH_STATUS)PDH_MORE_DATA)
         {
             BYTE* nb = static_cast<BYTE*>(realloc(g_pdhBuf, size));
-            if (!nb) return 0;
+            if (!nb) break;
             g_pdhBuf = nb;
             g_pdhBufSize = size;
             continue;
         }
-        if (st != ERROR_SUCCESS) return 0;
-
-        auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(g_pdhBuf);
-        double acc = 0;
-        for (DWORD i = 0; i < count; i++)
-        {
-            DWORD cs = items[i].FmtValue.CStatus;
-            if (cs != PDH_CSTATUS_VALID_DATA && cs != PDH_CSTATUS_NEW_DATA) continue;
-            double v = items[i].FmtValue.doubleValue;
-            acc = takeMax ? (v > acc ? v : acc) : acc + v;
-        }
-        return acc;
+        if (st != ERROR_SUCCESS) break;
+        return reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(g_pdhBuf);
     }
-    return 0;
+    *count = 0;
+    return nullptr;
+}
+
+static bool ValidItem(const PDH_FMT_COUNTERVALUE_ITEM_W& it)
+{
+    return it.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || it.FmtValue.CStatus == PDH_CSTATUS_NEW_DATA;
+}
+
+// Sum (or max) over all instances.
+static double ReadCounter(PDH_HCOUNTER c, bool takeMax)
+{
+    DWORD count;
+    PDH_FMT_COUNTERVALUE_ITEM_W* items = FetchArray(c, &count);
+    double acc = 0;
+    for (DWORD i = 0; i < count; i++)
+    {
+        if (!ValidItem(items[i])) continue;
+        double v = items[i].FmtValue.doubleValue;
+        acc = takeMax ? (v > acc ? v : acc) : acc + v;
+    }
+    return acc;
+}
+
+// CPU topology, read once at start-up: physical cores, threads, and which logical
+// processors share a core (SMT siblings), from GetLogicalProcessorInformationEx.
+static const int kMaxGroups = 32;
+static short g_coreOf[kMaxGroups * 64]; // logical processor (group*64 + bit) -> physical core, -1 unknown
+static int g_physCores, g_threads, g_pCores, g_eCores;
+static bool g_hybrid;                   // P- and E-cores (different efficiency classes)
+
+static void ReadTopology()
+{
+    for (short& c : g_coreOf) c = -1;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !len) return;
+    BYTE* buf = static_cast<BYTE*>(malloc(len));
+    if (!buf) return;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                         reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf), &len))
+    {
+        BYTE minClass = 255, maxClass = 0;
+        for (BYTE* p = buf; p < buf + len; p += reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(p)->Size)
+        {
+            BYTE c = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(p)->Processor.EfficiencyClass;
+            if (c < minClass) minClass = c;
+            if (c > maxClass) maxClass = c;
+        }
+        g_hybrid = maxClass > minClass;
+
+        int core = 0;
+        for (BYTE* p = buf; p < buf + len; p += reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(p)->Size)
+        {
+            const PROCESSOR_RELATIONSHIP& pr = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(p)->Processor;
+            for (WORD g = 0; g < pr.GroupCount; g++)
+            {
+                const GROUP_AFFINITY& ga = pr.GroupMask[g];
+                for (int b = 0; b < 64; b++)
+                {
+                    if (!(ga.Mask & ((KAFFINITY)1 << b))) continue;
+                    g_threads++;
+                    if (ga.Group < kMaxGroups) g_coreOf[ga.Group * 64 + b] = (short)core;
+                }
+            }
+            if (g_hybrid) (pr.EfficiencyClass == maxClass ? g_pCores : g_eCores)++;
+            core++;
+        }
+        g_physCores = core;
+    }
+    free(buf);
+}
+
+// Per logical processor, ordered by physical core so that the threads of one core sit
+// next to each other. Only read while the flyout is open.
+static const int kMaxCores = 512;
+static double g_cores[kMaxCores];   // %
+static int g_coreLabel[kMaxCores];  // logical processor number (used when the topology is unknown)
+static int g_coreGroup[kMaxCores];  // same value = same physical core
+static int g_coreCount;
+
+// Flyout name of entry i: "C0 T0" / "C0 T1" for the threads of a core with SMT, "C3" for a
+// core with one thread. Counted from 0 like Windows and the CPU itself, in the order they appear.
+static void ThreadName(int i, wchar_t* out, size_t len)
+{
+    if (g_coreGroup[i] >= 100000) // topology unknown for this one
+    {
+        _snwprintf_s(out, len, _TRUNCATE, L"%d", g_coreLabel[i]);
+        return;
+    }
+    int core = 0, first = 0;
+    for (int j = 1; j <= i; j++)
+        if (g_coreGroup[j] != g_coreGroup[j - 1])
+        {
+            core++;
+            first = j;
+        }
+    bool smt = (i + 1 < g_coreCount && g_coreGroup[i + 1] == g_coreGroup[i]) || i > first;
+    if (smt) _snwprintf_s(out, len, _TRUNCATE, L"C%d T%d", core, i - first);
+    else _snwprintf_s(out, len, _TRUNCATE, L"C%d", core);
+}
+
+static void ReadCores()
+{
+    static long long sortKey[kMaxCores];
+    DWORD count;
+    PDH_FMT_COUNTERVALUE_ITEM_W* items = FetchArray(g_cCores, &count);
+    int n = 0;
+    for (DWORD i = 0; i < count && n < kMaxCores; i++)
+    {
+        // Instances are "group,index"; skip "_Total" and the per-group "0,_Total".
+        const wchar_t* name = items[i].szName;
+        int group = 0, index = 0;
+        if (!name || wcsstr(name, L"_Total") || swscanf_s(name, L"%d,%d", &group, &index) != 2) continue;
+
+        double v = ValidItem(items[i]) ? items[i].FmtValue.doubleValue : 0;
+        v = v < 0 ? 0 : (v > 100 ? 100 : v);
+        int logical = group * 64 + index;
+        int core = (group >= 0 && group < kMaxGroups && index >= 0 && index < 64) ? g_coreOf[logical] : -1;
+        int coreKey = core >= 0 ? core : 100000 + logical; // unknown: a core of its own
+        long long key = (long long)coreKey << 20 | logical;
+
+        int j = n++;
+        while (j > 0 && sortKey[j - 1] > key) // insertion sort by (core, logical)
+        {
+            sortKey[j] = sortKey[j - 1];
+            g_cores[j] = g_cores[j - 1];
+            g_coreLabel[j] = g_coreLabel[j - 1];
+            g_coreGroup[j] = g_coreGroup[j - 1];
+            j--;
+        }
+        sortKey[j] = key;
+        g_cores[j] = v;
+        g_coreLabel[j] = logical;
+        g_coreGroup[j] = coreKey;
+    }
+    g_coreCount = n;
 }
 
 static uint64_t RegBytes(HKEY k, const wchar_t* name)
@@ -256,6 +395,7 @@ static bool SamplerInit()
 {
     if (PdhOpenQueryW(nullptr, 0, &g_query) != ERROR_SUCCESS) return false;
     g_cCpu       = AddCounter(L"\\Processor Information(_Total)\\% Processor Utility");
+    g_cCores     = AddCounter(L"\\Processor Information(*)\\% Processor Utility");
     g_cGpu       = AddCounter(L"\\GPU Engine(*engtype_3D)\\Utilization Percentage");
     g_cVram      = AddCounter(L"\\GPU Adapter Memory(*)\\Dedicated Usage");
     g_cNetUp     = AddCounter(L"\\Network Interface(*)\\Bytes Sent/sec");
@@ -279,6 +419,8 @@ static void SamplerRead(Sample& s)
     double cpu = ReadCounter(g_cCpu, false), gpu = ReadCounter(g_cGpu, false);
     s.cpu = cpu < 100 ? cpu : 100;
     s.ram = ram;
+    s.ramTotal = m.ullTotalPhys;
+    s.ramUsed = m.ullTotalPhys - m.ullAvailPhys;
     s.gpu = gpu < 100 ? gpu : 100;
     s.vramUsed = (uint64_t)ReadCounter(g_cVram, true);
     s.vramTotal = g_vramTotal;
@@ -470,6 +612,7 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
                                             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
         SendMessageW(d, WM_SETICON, ICON_BIG, (LPARAM)iconBig);
         SendMessageW(d, WM_SETICON, ICON_SMALL, (LPARAM)iconSmall);
+        SetNumber(d, IDC_INTERVAL, g_settings.interval);
         SetNumber(d, IDC_NET_DOWN, g_settings.netDown);
         SetNumber(d, IDC_NET_UP, g_settings.netUp);
         SetNumber(d, IDC_DISK, g_settings.disk);
@@ -484,6 +627,11 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)
         {
             Settings s;
+            if (!GetNumber(d, IDC_INTERVAL, &s.interval) || s.interval < kMinInterval || s.interval > kMaxInterval)
+            {
+                MessageBoxW(d, L"Update every: enter a number of seconds from 0.5 to 10.", L"PerfTray", MB_OK | MB_ICONWARNING);
+                return TRUE;
+            }
             if (!GetNumber(d, IDC_NET_DOWN, &s.netDown) || !GetNumber(d, IDC_NET_UP, &s.netUp) ||
                 !GetNumber(d, IDC_DISK, &s.disk))
             {
@@ -493,6 +641,7 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             g_settings = s;
             if (!SaveSettings(s))
                 MessageBoxW(d, L"Could not save the settings.", L"PerfTray", MB_OK | MB_ICONWARNING);
+            if (g_wnd) SetTimer(g_wnd, 1, IntervalMs(s), nullptr); // same timer ID: replaces the old interval
 
             bool autoStart = IsDlgButtonChecked(d, IDC_AUTOSTART) == BST_CHECKED;
             if (autoStart != g_autoStartWhenOpened && !SetAutoStart(autoStart))
@@ -515,6 +664,260 @@ static void ShowSettings(bool firstRun = false)
     }
     DialogBoxParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc, firstRun ? 1 : 0);
     g_dlg = nullptr;
+}
+
+// ===================================================================== flyout
+// Single click on the tray icon: a small borderless panel next to the icon, like the
+// Windows volume or network flyouts. It closes when it loses focus, on Esc, or when the
+// icon is clicked again. Plain bars on a dark panel; no warning zone. In each bar the
+// label sits on the left and the value on the right.
+//
+//   CPU (total)                  1 bar
+//   cores                        4 per row
+//   RAM / GPU / VRAM             1 bar each
+//   Disk read | Disk write       2 per row
+//   Net up    | Net down         2 per row
+
+static HWND g_flyout;
+static HFONT g_font;
+static Sample g_last;               // latest reading, drawn by the flyout
+static ULONGLONG g_flyoutHiddenAt;  // to tell "click that closed it" from "click to open"
+
+// Dark panel colours.
+static const COLORREF kPanelBg = RGB(0x20, 0x20, 0x20);
+static const COLORREF kCellFrame = RGB(0x3C, 0x3C, 0x3C);
+static const COLORREF kCellTrack = RGB(0x2B, 0x2B, 0x2B);
+static const COLORREF kCellText = RGB(0xE8, 0xE8, 0xE8);
+
+static COLORREF FillColor(uint32_t rgb)
+{
+    uint32_t c = Blend(rgb, 0x202020, 0.35); // the icon colours, toned down so light text stays readable
+    return RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+}
+
+static void FillSolid(HDC hdc, const RECT& r, COLORREF c)
+{
+    HBRUSH b = CreateSolidBrush(c);
+    FillRect(hdc, &r, b);
+    DeleteObject(b);
+}
+
+// Inside of a bar (no frame): dark track, coloured fill, label left, value right.
+static void DrawBar(HDC hdc, RECT r, double frac, uint32_t rgb, const wchar_t* label, const wchar_t* value, int textPad)
+{
+    FillSolid(hdc, r, kCellTrack);
+    if (!(frac > 0)) frac = 0;
+    if (frac > 1) frac = 1;
+    int w = (int)lround(frac * (r.right - r.left));
+    if (w > 0)
+    {
+        RECT f = r;
+        f.right = r.left + w;
+        FillSolid(hdc, f, FillColor(rgb));
+    }
+    RECT t = r;
+    t.left += textPad;
+    t.right -= textPad;
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, kCellText);
+    const UINT fmt = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+    DrawTextW(hdc, value, -1, &t, DT_RIGHT | fmt);
+    DrawTextW(hdc, label, -1, &t, DT_LEFT | DT_END_ELLIPSIS | fmt);
+}
+
+// One bar in a 1 px frame.
+static void DrawCell(HDC hdc, RECT r, double frac, uint32_t rgb, const wchar_t* label, const wchar_t* value, int textPad)
+{
+    FillSolid(hdc, r, kCellFrame);
+    InflateRect(&r, -1, -1);
+    DrawBar(hdc, r, frac, rgb, label, value, textPad);
+}
+
+
+// Lays out (and, with draw, paints) the flyout into hdc, which has g_font selected.
+// Returns the client height; *width gets the client width.
+static int FlyoutLayout(HDC hdc, bool draw, int* width)
+{
+    int dpi = GetDeviceCaps(hdc, LOGPIXELSY);
+    TEXTMETRICW tm;
+    GetTextMetricsW(hdc, &tm);
+    const int pad = MulDiv(8, dpi, 96), gap = MulDiv(4, dpi, 96), groupGap = MulDiv(10, dpi, 96);
+    const int rowH = tm.tmHeight + MulDiv(6, dpi, 96), textPad = MulDiv(5, dpi, 96);
+    const int W = MulDiv(320, dpi, 96), inner = W - 2 * pad;
+    *width = W;
+
+    const Sample& s = g_last;
+    double f[kBars];
+    Fractions(s, g_settings, f);
+    const double GiB = 1024.0 * 1024 * 1024;
+    wchar_t label[32], value[64];
+    int y = pad;
+
+    auto row = [&](int cols, int col, double frac, uint32_t rgb) {
+        if (!draw) return;
+        int cw = (inner - (cols - 1) * gap) / cols;
+        RECT r = { pad + col * (cw + gap), y, pad + col * (cw + gap) + cw, y + rowH };
+        if (col == cols - 1) r.right = pad + inner; // absorb rounding in the last column
+        DrawCell(hdc, r, frac, rgb, label, value, textPad);
+    };
+
+    // CPU total ("CPU  8C 16T", or "CPU  6P+8E 20T" on hybrid CPUs)
+    if (g_hybrid) _snwprintf_s(label, _TRUNCATE, L"CPU   %dP+%dE  %dT", g_pCores, g_eCores, g_threads);
+    else if (g_physCores) _snwprintf_s(label, _TRUNCATE, L"CPU   %dC  %dT", g_physCores, g_threads);
+    else wcscpy_s(label, L"CPU");
+    _snwprintf_s(value, _TRUNCATE, L"%.0f%%", s.cpu);
+    row(1, 0, f[0], kBarColors[0]);
+    y += rowH + gap;
+
+    // Threads, 4 per row: just the name ("C0 T1"); the bar length shows the load.
+    value[0] = 0;
+    for (int i = 0; i < g_coreCount; i++)
+    {
+        ThreadName(i, label, _countof(label));
+        row(4, i % 4, g_cores[i] / 100, kBarColors[0]);
+        if (i % 4 == 3 || i == g_coreCount - 1) y += rowH + gap;
+    }
+    y += groupGap - gap;
+
+    // RAM, GPU, VRAM
+    wcscpy_s(label, L"RAM");
+    _snwprintf_s(value, _TRUNCATE, L"%.1f / %.1f GB   %.0f%%", s.ramUsed / GiB, s.ramTotal / GiB, s.ram);
+    row(1, 0, f[1], kBarColors[1]);
+    y += rowH + gap;
+    wcscpy_s(label, L"GPU");
+    _snwprintf_s(value, _TRUNCATE, L"%.0f%%", s.gpu);
+    row(1, 0, f[2], kBarColors[2]);
+    y += rowH + gap;
+    wcscpy_s(label, L"VRAM");
+    if (s.vramTotal)
+        _snwprintf_s(value, _TRUNCATE, L"%.1f / %.0f GB   %.0f%%", s.vramUsed / GiB, s.vramTotal / GiB, s.VramPercent());
+    else
+        wcscpy_s(value, L"n/a");
+    row(1, 0, f[3], kBarColors[3]);
+    y += rowH + groupGap;
+
+    // Disk read | write, Net up | down
+    wcscpy_s(label, L"Disk R");
+    Rate(s.diskRead, value, _countof(value));
+    row(2, 0, f[4], kBarColors[4]);
+    wcscpy_s(label, L"Disk W");
+    Rate(s.diskWrite, value, _countof(value));
+    row(2, 1, f[5], kBarColors[5]);
+    y += rowH + gap;
+    wcscpy_s(label, L"Net ↑");
+    Rate(s.netUp, value, _countof(value));
+    row(2, 0, f[6], kBarColors[6]);
+    wcscpy_s(label, L"Net ↓");
+    Rate(s.netDown, value, _countof(value));
+    row(2, 1, f[7], kBarColors[7]);
+    y += rowH + pad;
+
+    return y;
+}
+
+static void HideFlyout()
+{
+    if (!IsWindowVisible(g_flyout)) return;
+    ShowWindow(g_flyout, SW_HIDE);
+    g_flyoutHiddenAt = GetTickCount64();
+}
+
+static void ShowFlyout()
+{
+    ReadCores();
+
+    // Size from the layout.
+    HDC sdc = GetDC(nullptr);
+    HGDIOBJ oldFont = SelectObject(sdc, g_font);
+    int cw = 0, ch = FlyoutLayout(sdc, false, &cw);
+    int margin = MulDiv(8, GetDeviceCaps(sdc, LOGPIXELSY), 96);
+    SelectObject(sdc, oldFont);
+    ReleaseDC(nullptr, sdc);
+
+    const DWORD style = WS_POPUP | WS_BORDER, exStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    RECT wr = { 0, 0, cw, ch };
+    AdjustWindowRectEx(&wr, style, FALSE, exStyle);
+    int w = wr.right - wr.left, h = wr.bottom - wr.top;
+
+    // Anchor at the tray icon (or the cursor if the shell can't say where it is).
+    NOTIFYICONIDENTIFIER id = { sizeof id };
+    id.hWnd = g_wnd;
+    id.uID = 1;
+    RECT ir;
+    if (FAILED(Shell_NotifyIconGetRect(&id, &ir)))
+    {
+        POINT pt;
+        GetCursorPos(&pt);
+        ir = { pt.x, pt.y, pt.x + 1, pt.y + 1 };
+    }
+    MONITORINFO mi = { sizeof mi };
+    GetMonitorInfoW(MonitorFromRect(&ir, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT& wa = mi.rcWork; // the screen minus the taskbar
+
+    int x = (ir.left + ir.right) / 2 - w / 2, y = (ir.top + ir.bottom) / 2 - h / 2;
+    if (ir.top >= wa.bottom) y = wa.bottom - h - margin;        // taskbar at the bottom
+    else if (ir.bottom <= wa.top) y = wa.top + margin;          // at the top
+    else if (ir.left >= wa.right) x = wa.right - w - margin;    // on the right
+    else if (ir.right <= wa.left) x = wa.left + margin;         // on the left
+    else y = wa.bottom - h - margin;                            // e.g. in the overflow panel
+    if (x > wa.right - w - margin) x = wa.right - w - margin;
+    if (x < wa.left + margin) x = wa.left + margin;
+    if (y > wa.bottom - h - margin) y = wa.bottom - h - margin;
+    if (y < wa.top + margin) y = wa.top + margin;
+
+    SetWindowPos(g_flyout, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    SetForegroundWindow(g_flyout); // so clicking anywhere else deactivates (and closes) it
+    InvalidateRect(g_flyout, nullptr, FALSE);
+}
+
+static void ToggleFlyout()
+{
+    if (IsWindowVisible(g_flyout))
+    {
+        HideFlyout();
+        return;
+    }
+    // Clicking the icon while the flyout is open first deactivates (closes) it;
+    // that same click must not open it again.
+    if (GetTickCount64() - g_flyoutHiddenAt < 400) return;
+    ShowFlyout();
+}
+
+static LRESULT CALLBACK FlyoutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) HideFlyout();
+        break;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) HideFlyout();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1; // painted in full by WM_PAINT
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HDC mem = CreateCompatibleDC(hdc); // double-buffered: no flicker on updates
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+        HGDIOBJ oldBmp = SelectObject(mem, bmp);
+        HGDIOBJ oldFont = SelectObject(mem, g_font);
+        FillSolid(mem, rc, kPanelBg);
+        int unused;
+        FlyoutLayout(mem, true, &unused);
+        BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, oldFont);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
 }
 
 // ===================================================================== tray
@@ -555,6 +958,13 @@ static void Tick()
     g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     if (icon && old) DestroyIcon(old);
+
+    g_last = s;
+    if (IsWindowVisible(g_flyout)) // per-core data is only read while someone is looking
+    {
+        ReadCores();
+        InvalidateRect(g_flyout, nullptr, FALSE);
+    }
 }
 
 static void ShowMenu()
@@ -592,8 +1002,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         Tick();
         return 0;
-    case WM_TRAY:
-        if (LOWORD(lp) == WM_LBUTTONDBLCLK) ShowSettings();
+    case WM_TRAY: // hover keeps the system tooltip; click = flyout, right-click = menu
+        if (LOWORD(lp) == WM_LBUTTONUP) ToggleFlyout();
         else if (LOWORD(lp) == WM_RBUTTONUP) ShowMenu();
         return 0;
     case WM_FIRST_RUN:
@@ -611,6 +1021,29 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 // ===================================================================== self-test
 // Headless check: a few readings into selftest.txt, plus the icon as enlarged BMPs
 // (one copy on a dark tile, one on a light tile).
+
+// 32-bpp top-down BMP of W*H pixels (0xAARRGGBB).
+static bool WriteBmp(const wchar_t* dir, const wchar_t* name, const uint32_t* px, int W, int H)
+{
+    wchar_t path[MAX_PATH * 2];
+    _snwprintf_s(path, _TRUNCATE, L"%s\\%s", dir, name);
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, path, L"wb") != 0 || !fp) return false;
+    BITMAPINFOHEADER bh = {};
+    bh.biSize = sizeof bh;
+    bh.biWidth = W;
+    bh.biHeight = -H;
+    bh.biPlanes = 1;
+    bh.biBitCount = 32;
+    bh.biCompression = BI_RGB;
+    BITMAPFILEHEADER bf = {};
+    bf.bfType = 0x4D42;
+    bf.bfOffBits = sizeof bf + sizeof bh;
+    bf.bfSize = bf.bfOffBits + (DWORD)W * H * 4;
+    bool ok = fwrite(&bf, sizeof bf, 1, fp) == 1 && fwrite(&bh, sizeof bh, 1, fp) == 1 &&
+              fwrite(px, 4, (size_t)W * H, fp) == (size_t)W * H;
+    return (fclose(fp) == 0) && ok;
+}
 
 static bool WriteTiles(const wchar_t* dir, const wchar_t* name, const double f[kBars], int n, int zoom)
 {
@@ -643,35 +1076,52 @@ static bool WriteTiles(const wchar_t* dir, const wchar_t* name, const double f[k
             out[y * W + x] = 0xFF000000u | c;
         }
 
-    wchar_t path[MAX_PATH * 2];
-    _snwprintf_s(path, _TRUNCATE, L"%s\\%s", dir, name);
-    FILE* fp = nullptr;
-    bool ok = false;
-    if (_wfopen_s(&fp, path, L"wb") == 0 && fp)
-    {
-        BITMAPINFOHEADER bh = {};
-        bh.biSize = sizeof bh;
-        bh.biWidth = W;
-        bh.biHeight = -H;
-        bh.biPlanes = 1;
-        bh.biBitCount = 32;
-        bh.biCompression = BI_RGB;
-        BITMAPFILEHEADER bf = {};
-        bf.bfType = 0x4D42;
-        bf.bfOffBits = sizeof bf + sizeof bh;
-        bf.bfSize = bf.bfOffBits + (DWORD)W * H * 4;
-        ok = fwrite(&bf, sizeof bf, 1, fp) == 1 && fwrite(&bh, sizeof bh, 1, fp) == 1 &&
-             fwrite(out, 4, (size_t)W * H, fp) == (size_t)W * H;
-        ok = (fclose(fp) == 0) && ok;
-    }
+    bool ok = WriteBmp(dir, name, out, W, H);
     free(out);
     free(src);
+    return ok;
+}
+
+// The flyout as it would look with the latest reading, into flyout.bmp.
+static bool WriteFlyout(const wchar_t* dir)
+{
+    HDC sdc = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(sdc);
+    ReleaseDC(nullptr, sdc);
+    HGDIOBJ oldFont = SelectObject(mem, g_font);
+    int w = 0, h = FlyoutLayout(mem, false, &w);
+
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    uint32_t* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits), nullptr, 0);
+    bool ok = false;
+    if (bmp)
+    {
+        HGDIOBJ oldBmp = SelectObject(mem, bmp);
+        RECT rc = { 0, 0, w, h };
+        FillSolid(mem, rc, kPanelBg);
+        FlyoutLayout(mem, true, &w);
+        GdiFlush();
+        for (int i = 0; i < w * h; i++) bits[i] |= 0xFF000000u; // GDI leaves alpha at 0
+        ok = WriteBmp(dir, L"flyout.bmp", bits, w, h);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+    }
+    SelectObject(mem, oldFont);
+    DeleteDC(mem);
     return ok;
 }
 
 static int SelfTest(const wchar_t* dir)
 {
     SHCreateDirectoryExW(nullptr, dir, nullptr); // creates missing parent folders too
+    ReadTopology();
     if (!SamplerInit()) return 1;
 
     Settings st; // defaults, like the .NET self-test
@@ -687,8 +1137,9 @@ static int SelfTest(const wchar_t* dir)
         int k = _snwprintf_s(text + used, _countof(text) - used, _TRUNCATE, L"--- sample %d\r\n%s\r\n", i + 1, tip);
         if (k > 0) used += (size_t)k;
     }
-    int k = _snwprintf_s(text + used, _countof(text) - used, _TRUNCATE, L"--- small icon size: %d\r\n",
-                         GetSystemMetrics(SM_CXSMICON));
+    int k = _snwprintf_s(text + used, _countof(text) - used, _TRUNCATE,
+                         L"--- small icon size: %d\r\n--- topology: %d cores (%d P, %d E), %d threads\r\n",
+                         GetSystemMetrics(SM_CXSMICON), g_physCores, g_pCores, g_eCores, g_threads);
     if (k > 0) used += (size_t)k;
 
     char utf8[8192];
@@ -710,6 +1161,14 @@ static int SelfTest(const wchar_t* dir)
     WriteTiles(dir, L"icon-demo-16.bmp", demo, 16, 10);
     WriteTiles(dir, L"icon-demo-20.bmp", demo, 20, 8);
     WriteTiles(dir, L"icon-demo-24.bmp", demo, 24, 7);
+
+    NONCLIENTMETRICSW ncm = { sizeof ncm };
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0)) g_font = CreateFontIndirectW(&ncm.lfMessageFont);
+    if (!g_font) g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    g_last = s;
+    ReadCores();
+    WriteFlyout(dir);
+    DeleteObject(g_font);
 
     SamplerClose();
     return 0;
@@ -742,6 +1201,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 
     LoadSettings(g_settings);
     FollowAutoStart();
+    ReadTopology();
     if (!SamplerInit())
     {
         MessageBoxW(nullptr, L"Could not open the performance counters.", L"PerfTray", MB_OK | MB_ICONERROR);
@@ -761,10 +1221,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
                             nullptr, nullptr, inst, nullptr);
     if (!g_wnd) return 1;
 
+    // Flyout: owned by the hidden window, kept hidden until the icon is clicked.
+    NONCLIENTMETRICSW ncm = { sizeof ncm };
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0))
+        g_font = CreateFontIndirectW(&ncm.lfMessageFont); // the system's UI font
+    if (!g_font) g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+
+    WNDCLASSEXW fc = { sizeof fc };
+    fc.lpfnWndProc = FlyoutProc;
+    fc.hInstance = inst;
+    fc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    fc.lpszClassName = L"PerfTrayFlyout";
+    RegisterClassExW(&fc);
+    g_flyout = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, fc.lpszClassName, L"PerfTray",
+                               WS_POPUP | WS_BORDER, 0, 0, 0, 0, g_wnd, nullptr, inst, nullptr);
+
     const double idle[kBars] = {};
     g_icon = MakeIcon(idle);
     AddTrayIcon();
-    SetTimer(g_wnd, 1, 1000, nullptr);
+    SetTimer(g_wnd, 1, IntervalMs(g_settings), nullptr);
 
     // Start-up check: no saved settings yet -> open the settings once the message loop runs.
     if (!SettingsSaved()) PostMessageW(g_wnd, WM_FIRST_RUN, 0, 0);
@@ -780,6 +1255,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     if (g_icon) DestroyIcon(g_icon);
     if (g_bmColor) DeleteObject(g_bmColor);
     if (g_bmMask) DeleteObject(g_bmMask);
+    if (g_font) DeleteObject(g_font); // a no-op for the stock fallback font
     if (mutex) CloseHandle(mutex);
     return 0;
 }
