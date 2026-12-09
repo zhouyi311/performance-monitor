@@ -33,7 +33,7 @@ Monitor or a tool like HWiNFO when you need them.
 
 ## Download
 
-Get `PerfTray-1.1.0-cpp-x64.zip` from
+Get `PerfTray-1.2.0-cpp-x64.zip` from
 [Releases](https://github.com/zhouyi311/performance-monitor/releases), unzip
 it anywhere and run `PerfTray.exe`. It needs Windows 10 or 11, 64-bit, and
 nothing else. The first time it runs, the settings open by themselves, with
@@ -159,7 +159,7 @@ anything and writes them to `selftest.txt`, with enlarged previews of the
 icon. The C++ version writes BMP files and also renders the flyout to
 `flyout.bmp`; the .NET version writes PNG files.
 
-The app icon, `assets\PerfTray.ico`, is the letter P drawn with PerfTray's own
+The app icon, `assets\PerfTray.ico`, is a rounded letter P drawn with PerfTray's own
 bars: the red at its right edge is the warning zone. `tools\make-icon.ps1`
 regenerates it.
 

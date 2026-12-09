@@ -1,9 +1,10 @@
 # Generates assets\PerfTray.ico: the letter P drawn with PerfTray's own bars.
 #
-# Same palette and drawing rules as the tray icon (cpp\src\main.cpp Render(), dotnet\src\BarIcon.cs):
-# 8 horizontal bars, each a pair colour, growing left to right, with the 3-column warning
-# zone at the right end. The three full bars reach the zone, so the red forms the right
-# side of the P's bowl. Transparent background (no track) so the letter reads clearly.
+# Same palette and warning zone as the tray icon (cpp\src\main.cpp Render(), dotnet\src\BarIcon.cs):
+# 8 bars of 2 pixel rows each, top to bottom, growing left to right, the last 3 columns
+# blending toward red. Unlike the tray icon, each pixel row of the 16 x 16 master has its own
+# length, so the P's bowl gets rounded corners; its right edge sits in the warning zone and
+# turns red. Transparent background (no track) so the letter reads clearly.
 #
 # Usage: powershell -ExecutionPolicy Bypass -File tools\make-icon.ps1 [-Preview <png>]
 
@@ -16,7 +17,9 @@ Add-Type -AssemblyName System.Drawing
 
 $BarColors = 0x4CD964, 0x1F8F3A, 0xFFB03A, 0xC86A00, 0xD08CFF, 0x8A3FD1, 0x5AB8FF, 0x1F6FD0
 $Red = 0xFF3030
-$Lengths = 13, 16, 16, 16, 13, 4, 4, 4   # bar lengths in sixteenths: the P
+# The P, one length per pixel row of the 16 x 16 master (in sixteenths of the width):
+# a bowl with rounded corners over rows 0-7, a 6-wide stem over rows 8-15.
+$RowLengths = 14, 15, 16, 16, 16, 16, 15, 14, 6, 6, 6, 6, 6, 6, 6, 6
 $Sizes = 16, 20, 24, 32, 48, 256
 
 function Round-Away([double]$v) { [int][math]::Round($v, [MidpointRounding]::AwayFromZero) }
@@ -33,17 +36,16 @@ function Blend([int]$a, [int]$b, [double]$t) {
 # Returns n*n ARGB pixels (top-down) as [int[]] (0xAARRGGBB; PowerShell hex literals are signed).
 function Render-P([int]$n) {
     $px = New-Object 'int[]' ($n * $n)
-    $barH = [math]::Max(1, [math]::Floor($n / 8))
-    $top = [math]::Floor(($n - $barH * 8) / 2)
-    $step = [math]::Max(1, [math]::Floor($n / 16))
+    $step = [math]::Max(1, [math]::Floor($n / 16))   # warning-zone column width
     $zoneStart = $n - 3 * $step
-    for ($i = 0; $i -lt 8; $i++) {
-        $w = Round-Away ($Lengths[$i] / 16.0 * $n)
+    for ($y = 0; $y -lt $n; $y++) {
+        $m = [math]::Floor($y * 16 / $n)             # row of the 16 x 16 master
+        $bar = [math]::Floor($m / 2)                 # 2 master rows per bar: its colour
+        $w = Round-Away ($RowLengths[$m] / 16.0 * $n)
         for ($x = 0; $x -lt $w; $x++) {
-            if ($x -lt $zoneStart) { $c = $BarColors[$i] }
-            else { $c = Blend $BarColors[$i] $Red (([math]::Floor(($x - $zoneStart) / $step) + 1) / 3.0) }
-            $argb = [int](0xFF000000 -bor $c)
-            for ($y = $top + $i * $barH; $y -lt $top + ($i + 1) * $barH; $y++) { $px[$y * $n + $x] = $argb }
+            if ($x -lt $zoneStart) { $c = $BarColors[$bar] }
+            else { $c = Blend $BarColors[$bar] $Red (([math]::Floor(($x - $zoneStart) / $step) + 1) / 3.0) }
+            $px[$y * $n + $x] = [int](0xFF000000 -bor $c)
         }
     }
     , $px
