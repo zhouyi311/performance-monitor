@@ -1,7 +1,7 @@
 # PerfTray
 
-A tiny Windows performance monitor that lives only in the system tray.
-No window, no dashboard: the tray icon itself is the display.
+A tiny performance monitor that lives only in the Windows system tray or the
+macOS menu bar. No window, no dashboard: the icon itself is the display.
 
 | Idle | Under load |
 |---|---|
@@ -116,6 +116,36 @@ On Windows 11, new tray icons start in the overflow (^) area. Drag the icon
 onto the taskbar, or turn it on under Settings > Personalization > Taskbar >
 Other system tray icons.
 
+## macOS
+
+Get `PerfTray-1.2.0-mac.zip` from
+[Releases](https://github.com/zhouyi311/performance-monitor/releases). It
+needs macOS 13 or later and runs natively on Apple silicon and Intel Macs.
+Unzip it and drag `PerfTray.app` into Applications.
+
+The app is not notarized by Apple, so the first start is blocked once: open
+it, click Done, then go to System Settings > Privacy & Security and click
+**Open Anyway**. After that it opens normally.
+
+It works like the Windows version, with the same bars, colours, flyout,
+settings and first run. The differences:
+
+- **The icon stands its bars up.** The menu bar is short but wide, so the
+  eight bars are vertical, 3 pt wide and 18 pt tall, in the same order from
+  left to right. They fill from the bottom, and the warning zone is at the
+  top.
+- **Right-click or Control-click** for Settings and Quit.
+- **Start at login** adds PerfTray to System Settings > General > Login Items.
+  Move the app to Applications before you tick it.
+- **VRAM:** Apple silicon has no separate video memory. The bar shows the
+  memory the GPU is using, out of all the RAM.
+- **Settings** are saved in the app's preferences
+  (`defaults read io.github.zhouyi311.PerfTray`) under the same names as the
+  Windows registry values.
+
+On MacBooks with a notch, menu bar icons that don't fit are hidden. Hold ⌘
+and drag PerfTray toward the right of the menu bar to keep it visible.
+
 ## The .NET version
 
 The repository also holds a .NET Framework 4.8 version in `dotnet/`. It is
@@ -154,10 +184,24 @@ dotnet build dotnet\PerfTray.csproj -c Release
 
 Output: `dotnet\bin\Release\net48\PerfTray.exe`
 
+**macOS** (`mac/`): needs the Xcode command line tools; no Xcode project. Run:
+
+```
+sh mac/build.sh
+```
+
+Output: `mac/build/PerfTray.app` and `mac/build/PerfTray-mac.zip`, one
+universal app for Apple silicon and Intel with an ad-hoc signature. GitHub
+Actions builds it on every push that changes `mac/`
+([.github/workflows/mac.yml](.github/workflows/mac.yml)) and runs its
+self-test. [docs/mac-port.md](docs/mac-port.md) has notes on the port.
+
 `PerfTray.exe --selftest <folder>` takes a few readings without showing
 anything and writes them to `selftest.txt`, with enlarged previews of the
 icon. The C++ version writes BMP files and also renders the flyout to
-`flyout.bmp`; the .NET version writes PNG files.
+`flyout.bmp`; the .NET version writes PNG files. The macOS app takes the same
+option (`PerfTray.app/Contents/MacOS/PerfTray --selftest <folder>`) and writes
+PNG files, including the flyout.
 
 The app icon, `assets\PerfTray.ico`, is a rounded letter P drawn with PerfTray's own
 bars: the red at its right edge is the warning zone. `tools\make-icon.ps1`

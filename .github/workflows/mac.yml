@@ -1,0 +1,33 @@
+name: macOS build
+
+on:
+  push:
+    paths:
+      - 'mac/**'
+      - '.github/workflows/mac.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: sh mac/build.sh
+
+      - name: Self-test
+        timeout-minutes: 2
+        run: mac/build/PerfTray.app/Contents/MacOS/PerfTray --selftest mac/build/selftest
+
+      # The zip keeps the app's permissions and signature; upload it as is.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PerfTray-mac
+          path: mac/build/PerfTray-mac.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest
+          path: mac/build/selftest
