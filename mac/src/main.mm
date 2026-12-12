@@ -200,10 +200,77 @@ static void ReadTopology()
     }
 }
 
+// Apple silicon: which logical CPUs are P- and E-cores, from the device tree
+// (IODeviceTree:/cpus/cpuN, "cluster-type" = "P" or "E"). Empty if unknown or not hybrid.
+static std::vector<char> g_cpuKind;
+
+static void ReadCoreKinds()
+{
+    if (!g_hybrid || g_threads <= 0) return;
+    std::vector<char> kind((size_t)g_threads, 0);
+    io_registry_entry_t cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus");
+    if (!cpus) return;
+    io_iterator_t it = 0;
+    if (IORegistryEntryGetChildIterator(cpus, kIODeviceTreePlane, &it) == KERN_SUCCESS)
+    {
+        for (io_registry_entry_t e; (e = IOIteratorNext(it));)
+        {
+            NSData* type = CFBridgingRelease(IORegistryEntryCreateCFProperty(e, CFSTR("cluster-type"), kCFAllocatorDefault, 0));
+            NSData* idData = CFBridgingRelease(IORegistryEntryCreateCFProperty(e, CFSTR("logical-cpu-id"), kCFAllocatorDefault, 0));
+            int id = -1;
+            if ([idData isKindOfClass:[NSData class]] && idData.length >= 4)
+            {
+                uint32_t v;
+                memcpy(&v, idData.bytes, 4);
+                id = (int)v;
+            }
+            else
+            {
+                io_name_t name;
+                if (IORegistryEntryGetName(e, name) == KERN_SUCCESS) sscanf(name, "cpu%d", &id);
+            }
+            char k = ([type isKindOfClass:[NSData class]] && type.length) ? ((const char*)type.bytes)[0] : 0;
+            if (id >= 0 && id < g_threads && (k == 'P' || k == 'E')) kind[(size_t)id] = k;
+            IOObjectRelease(e);
+        }
+        IOObjectRelease(it);
+    }
+    IOObjectRelease(cpus);
+
+    int e = 0;
+    for (char k : kind)
+    {
+        if (!k) return; // incomplete: keep the plain C names
+        if (k == 'E') e++;
+    }
+    if (e == g_eCores) g_cpuKind = kind;
+}
+
+// Flyout order: P-cores first, then E-cores (Apple silicon numbers its E-cores first).
+static std::vector<int> CpuOrder(size_t n)
+{
+    std::vector<int> order;
+    for (int pass = 0; pass < 2; pass++)
+        for (size_t i = 0; i < n; i++)
+        {
+            bool isE = i < g_cpuKind.size() && g_cpuKind[i] == 'E';
+            if (isE == (pass == 1)) order.push_back((int)i);
+        }
+    return order;
+}
+
 // Flyout name of logical processor i: "C0 T0" / "C0 T1" with Hyper-Threading (Intel), "C3" for a
-// core with one thread (Apple silicon). Counted from 0 like the system.
+// core with one thread. On Apple silicon with known P/E cores: "P0" ... and "E0" ..., each kind
+// counted on its own. Counted from 0 like the system.
 static NSString* ThreadName(int i)
 {
+    if ((size_t)i < g_cpuKind.size())
+    {
+        int n = 0;
+        for (int j = 0; j < i; j++)
+            if (g_cpuKind[(size_t)j] == g_cpuKind[(size_t)i]) n++;
+        return [NSString stringWithFormat:@"%c%d", g_cpuKind[(size_t)i], n];
+    }
     if (g_threadsPerCore > 1)
         return [NSString stringWithFormat:@"C%d T%d", i / g_threadsPerCore, i % g_threadsPerCore];
     return [NSString stringWithFormat:@"C%d", i];
@@ -394,7 +461,7 @@ static void Fractions(const Sample& s, const Settings& st, double f[kBars])
 // Drawn pixel by pixel for 1x and 2x screens, so every bar edge sits on a whole pixel.
 
 static const int kZoneSteps = 3;
-static const int kBarWidthPt = 3; // each bar, in points: 8 bars = 24 pt
+static const int kBarWidthPt = 2; // each bar, in points (4 px on Retina): 8 bars = 16 pt
 static const uint32_t kBarColors[kBars] = {
     0x4CD964, 0x1F8F3A, // CPU / RAM      green
     0xFFB03A, 0xC86A00, // GPU / VRAM     orange
@@ -737,14 +804,16 @@ static CGFloat FlyoutLayout(bool draw, CGFloat scale, CGFloat* width)
     row(1, 0, f[0], kBarColors[0]);
     y += rowH + gap;
 
-    // Threads, 4 per row: just the name ("C0 T1"); the bar length shows the load.
+    // Threads, 4 per row: just the name ("C0 T1", "P0", "E0"); the bar length shows the load.
     value = @"";
-    int n = (int)g_coreLoad.size();
-    for (int i = 0; i < n; i++)
+    std::vector<int> order = CpuOrder(g_coreLoad.size());
+    int n = (int)order.size();
+    for (int d = 0; d < n; d++)
     {
+        int i = order[(size_t)d];
         label = ThreadName(i);
-        row(4, i % 4, g_coreLoad[(size_t)i] / 100, kBarColors[0]);
-        if (i % 4 == 3 || i == n - 1) y += rowH + gap;
+        row(4, d % 4, g_coreLoad[(size_t)i] / 100, kBarColors[0]);
+        if (d % 4 == 3 || d == n - 1) y += rowH + gap;
     }
     y += groupGap - gap;
 
@@ -1023,22 +1092,105 @@ static void SetHover(int h)
 
 @interface SettingsDelegate : NSObject <NSWindowDelegate>
 - (void)ok:(id)sender;
+- (void)checkForUpdates:(id)sender;
+- (void)website:(id)sender;
 @end
 
 static SettingsWindow* g_settingsWin;
 static SettingsDelegate* g_settingsDelegate;
-static NSTextField *g_fInterval, *g_fNetDown, *g_fNetUp, *g_fDisk;
-static NSButton* g_cbAutoStart;
+static NSTextField *g_fInterval, *g_fNetDown, *g_fNetUp, *g_fDisk, *g_updateStatus;
+static NSButton *g_cbAutoStart, *g_btnUpdate;
 static bool g_autoStartWhenOpened; // login items are only touched if the box was changed
+
+// ---- update check ----
+// Only when "Check for Updates" is clicked: one HTTPS request for the latest GitHub release.
+// A newer version is not downloaded: the button turns into "Download", which opens the release
+// page in the browser.
+
+static NSString* const kReleasesUrl = @"https://github.com/zhouyi311/performance-monitor/releases/latest";
+static NSString* const kLatestApi = @"https://api.github.com/repos/zhouyi311/performance-monitor/releases/latest";
+static NSString* const kWebsiteUrl = @"https://ez2run.com";
+static bool g_updateAvailable, g_checking;
+
+static NSString* AppVersion()
+{
+    NSString* v = [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"];
+    return v ?: @"?";
+}
+
+// "v1.12.3" -> 1, 12, 3 packed into one number that compares like the version.
+static long PackVersion(NSString* s)
+{
+    int v[3] = {};
+    const char* p = s.UTF8String;
+    while (*p && (*p < '0' || *p > '9')) p++;
+    sscanf(p, "%d.%d.%d", &v[0], &v[1], &v[2]);
+    return (long)(v[0] & 0x3FF) << 20 | (long)(v[1] & 0x3FF) << 10 | (v[2] & 0x3FF);
+}
+
+// Calls done on the main thread with the latest release's tag ("v1.3.0"), or nil on failure.
+static void FetchLatest(void (^done)(NSString* tag))
+{
+    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kLatestApi]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:10];
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req
+                                     completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
+                                         NSString* tag = nil;
+                                         if (!err && [resp isKindOfClass:[NSHTTPURLResponse class]] &&
+                                             ((NSHTTPURLResponse*)resp).statusCode == 200 && data)
+                                         {
+                                             id j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                                             id t = [j isKindOfClass:[NSDictionary class]] ? j[@"tag_name"] : nil;
+                                             if ([t isKindOfClass:[NSString class]]) tag = t;
+                                         }
+                                         dispatch_async(dispatch_get_main_queue(), ^{ done(tag); });
+                                     }] resume];
+}
+
+static void ShowUpdateResult(NSString* tag)
+{
+    g_checking = false;
+    if (!g_settingsWin) return; // closed meanwhile
+    g_btnUpdate.enabled = YES;
+    if (!tag)
+        g_updateStatus.stringValue = @"Could not check for updates. Please try again later.";
+    else if (PackVersion(tag) > PackVersion(AppVersion()))
+    {
+        NSString* v = [tag hasPrefix:@"v"] ? [tag substringFromIndex:1] : tag;
+        g_updateStatus.stringValue = [NSString stringWithFormat:@"Version %@ is available.", v];
+        g_btnUpdate.title = @"Download";
+        g_updateAvailable = true;
+    }
+    else
+        g_updateStatus.stringValue = [NSString stringWithFormat:@"PerfTray %@ is the latest version.", AppVersion()];
+}
+
+static void OpenUrl(NSString* url) { [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]]; }
 
 @implementation SettingsDelegate
 - (void)ok:(id)sender { [g_settingsWin performClose:nil]; }
+- (void)checkForUpdates:(id)sender
+{
+    if (g_updateAvailable)
+    {
+        OpenUrl(kReleasesUrl);
+        return;
+    }
+    if (g_checking) return;
+    g_checking = true;
+    g_updateStatus.stringValue = @"Checking for updates…";
+    g_btnUpdate.enabled = NO;
+    FetchLatest(^(NSString* tag) { ShowUpdateResult(tag); });
+}
+- (void)website:(id)sender { OpenUrl(kWebsiteUrl); }
 - (BOOL)windowShouldClose:(NSWindow*)w { return TrySaveSettings(); }
 - (void)windowWillClose:(NSNotification*)n
 {
     g_settingsWin = nil;
-    g_fInterval = g_fNetDown = g_fNetUp = g_fDisk = nil;
-    g_cbAutoStart = nil;
+    g_fInterval = g_fNetDown = g_fNetUp = g_fDisk = g_updateStatus = nil;
+    g_cbAutoStart = g_btnUpdate = nil;
 }
 @end
 
@@ -1108,12 +1260,20 @@ static NSTextField* AddField(NSView* v, CGFloat x, CGFloat y, double value)
     return f;
 }
 
-// Closing the window always saves the settings, so the first-run window only ever appears once.
-static void ShowSettings(bool firstRun)
+static NSButton* AddButton(NSView* v, NSString* title, SEL action, CGFloat x, CGFloat y, CGFloat minW)
 {
-    if (!g_settingsWin)
+    NSButton* b = [NSButton buttonWithTitle:title target:g_settingsDelegate action:action];
+    [b sizeToFit];
+    CGFloat w = b.frame.size.width < minW ? minW : b.frame.size.width;
+    b.frame = NSMakeRect(x, y, w, 28);
+    [v addSubview:b];
+    return b;
+}
+
+static void BuildSettingsWindow(bool firstRun)
+{
     {
-        const CGFloat W = 300, H = 258, fx = 140, ux = 218;
+        const CGFloat W = 380, H = 292, fx = 150, ux = 228;
         g_settingsWin = [[SettingsWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
                                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                                             backing:NSBackingStoreBuffered
@@ -1130,34 +1290,42 @@ static void ShowSettings(bool firstRun)
         g_fInterval = AddField(v, fx, 16, g_settings.interval);
         AddLabel(v, @"seconds", ux, 16, 70);
 
-        AddLabel(v, @"A bar is full at:", 16, 50, 200);
-        AddLabel(v, @"Network down:", 28, 76, 110);
+        AddLabel(v, @"Full scale (100 Mbps = 12.5 MB/s):", 16, 50, W - 32);
+        AddLabel(v, @"Network down:", 28, 76, 120);
         g_fNetDown = AddField(v, fx, 76, g_settings.netDown);
         AddLabel(v, @"MB/s", ux, 76, 60);
-        AddLabel(v, @"Network up:", 28, 104, 110);
+        AddLabel(v, @"Network up:", 28, 104, 120);
         g_fNetUp = AddField(v, fx, 104, g_settings.netUp);
         AddLabel(v, @"MB/s", ux, 104, 60);
-        AddLabel(v, @"Disk read/write:", 28, 132, 110);
+        AddLabel(v, @"Disk read/write:", 28, 132, 120);
         g_fDisk = AddField(v, fx, 132, g_settings.disk);
         AddLabel(v, @"MB/s", ux, 132, 60);
 
-        NSTextField* hint = AddLabel(v, @"100 Mbps = 12.5 MB/s", 16, 164, 200);
-        hint.textColor = [NSColor secondaryLabelColor];
-
         g_autoStartWhenOpened = IsAutoStart();
         g_cbAutoStart = [NSButton checkboxWithTitle:@"Start at login" target:nil action:nil];
-        g_cbAutoStart.frame = NSMakeRect(16, 192, 200, 20);
+        g_cbAutoStart.frame = NSMakeRect(16, 168, 200, 20);
         g_cbAutoStart.state = (firstRun || g_autoStartWhenOpened) ? NSControlStateValueOn : NSControlStateValueOff;
         [v addSubview:g_cbAutoStart];
 
-        NSButton* ok = [NSButton buttonWithTitle:@"OK" target:g_settingsDelegate action:@selector(ok:)];
+        g_updateStatus = AddLabel(v, [NSString stringWithFormat:@"PerfTray %@", AppVersion()], 16, 204, W - 32);
+        g_updateStatus.textColor = [NSColor secondaryLabelColor];
+        g_updateAvailable = g_checking = false;
+
+        const CGFloat by = H - 16 - 28;
+        g_btnUpdate = AddButton(v, @"Check for Updates", @selector(checkForUpdates:), 16, by, 150);
+        AddButton(v, @"Website", @selector(website:), NSMaxX(g_btnUpdate.frame) + 8, by, 90);
+        NSButton* ok = AddButton(v, @"OK", @selector(ok:), W - 16 - 80, by, 80);
         ok.keyEquivalent = @"\r";
-        ok.frame = NSMakeRect(W - 16 - 80, H - 16 - 28, 80, 28);
-        [v addSubview:ok];
 
         [g_settingsWin center];
         [g_settingsWin makeFirstResponder:g_fInterval];
     }
+}
+
+// Closing the window always saves the settings, so the first-run window only ever appears once.
+static void ShowSettings(bool firstRun)
+{
+    if (!g_settingsWin) BuildSettingsWindow(firstRun);
     [NSApp activateIgnoringOtherApps:YES];
     [g_settingsWin makeKeyAndOrderFront:nil];
 }
@@ -1223,6 +1391,7 @@ static AppDelegate* g_delegate;
 
     LoadSettings(g_settings);
     ReadTopology();
+    ReadCoreKinds();
     SamplerInit();
     CreateFonts();
     LoadFlyoutState();
@@ -1381,6 +1550,7 @@ static int SelfTest(const char* dirArg)
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     [NSApplication sharedApplication];
     ReadTopology();
+    ReadCoreKinds();
     SamplerInit();
 
     Settings st; // defaults
@@ -1414,6 +1584,37 @@ static int SelfTest(const char* dirArg)
     WriteFlyout(dir, @"flyout.png", 2);
     g_pinned = g_onTop = true; // the title bar with both toggles on
     WriteFlyout(dir, @"flyout-pinned.png", 2);
+
+    // The settings window, drawn without showing it.
+    BuildSettingsWindow(false);
+    NSView* sv = g_settingsWin.contentView;
+    NSBitmapImageRep* srep = [sv bitmapImageRepForCachingDisplayInRect:sv.bounds];
+    [sv cacheDisplayInRect:sv.bounds toBitmapImageRep:srep];
+    [[srep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+        writeToFile:[dir stringByAppendingPathComponent:@"settings.png"]
+         atomically:YES];
+
+    // A made-up M1-like CPU: E-cores numbered first by the system, shown after the P-cores.
+    g_hybrid = true;
+    g_pCores = g_eCores = 4;
+    g_physCores = g_threads = 8;
+    g_threadsPerCore = 1;
+    g_cpuKind = { 'E', 'E', 'E', 'E', 'P', 'P', 'P', 'P' };
+    g_coreLoad = { 5, 10, 15, 20, 90, 70, 50, 30 };
+    WriteFlyout(dir, @"flyout-hybrid.png", 2);
+
+    // The update check, as the button runs it.
+    __block bool done = false;
+    __block NSString* latest = nil;
+    FetchLatest(^(NSString* tag) {
+        latest = tag;
+        done = true;
+    });
+    for (int i = 0; i < 150 && !done; i++)
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    [text appendFormat:@"--- update check: latest %@, this %@, %@\n", latest ?: @"(failed)", AppVersion(),
+                       !latest ? @"failed" : (PackVersion(latest) > PackVersion(AppVersion()) ? @"newer available" : @"up to date")];
+    [text writeToFile:[dir stringByAppendingPathComponent:@"selftest.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     printf("%s", text.UTF8String);
     return 0;
 }

@@ -21,11 +21,12 @@ Click the icon for a little more detail, including every CPU thread:
 - **Always on.** Glance at the corner of the screen to see CPU, RAM, GPU,
   VRAM, disk and network, updated every second. Hover over the icon for exact
   numbers, or click it for per-thread CPU.
-- **Very small and portable.** One 78 KB exe: unzip and run. No installer, no
+- **Very small and portable.** One 86 KB exe: unzip and run. No installer, no
   runtime to download, no services, no drivers, no admin rights.
 - **Very light.** About 6 MB of memory and about 0.2% of one CPU core.
-- **Plain.** Classic Windows controls, a few settings in the registry, and no
-  network access, telemetry or updater.
+- **Plain.** Classic Windows controls, a few settings in the registry, no
+  telemetry and no automatic updates. It goes online only when you click
+  **Check for updates** in its settings.
 
 It is meant for the quick glance: is anything close to full right now? For
 history, per-process detail or temperatures, open Task Manager, Resource
@@ -33,7 +34,7 @@ Monitor or a tool like HWiNFO when you need them.
 
 ## Download
 
-Get `PerfTray-1.2.0-cpp-x64.zip` from
+Get `PerfTray-1.3.0-cpp-x64.zip` from
 [Releases](https://github.com/zhouyi311/performance-monitor/releases), unzip
 it anywhere and run `PerfTray.exe`. It needs Windows 10 or 11, 64-bit, and
 nothing else. The first time it runs, the settings open by themselves, with
@@ -76,7 +77,9 @@ simply keeps the bar full.
   cores), a bar for every thread, then RAM, GPU, VRAM, disk read and write,
   and network up and down. Thread bars are named by core and thread, counting
   from 0 like Windows does: `C0 T0` and `C0 T1` are the two threads of the
-  first core. The flyout updates while it is open and closes when you click
+  first core. On CPUs with performance and efficiency cores the letter says
+  which kind it is, and each kind counts on its own: `P0 T0` ... `P5 T1`, then
+  `E0` ... `E7`, P-cores first. The flyout updates while it is open and closes when you click
   anywhere else, press Esc or click the icon again. While it is closed,
   per-thread data is not read at all.
 - **Pin** and **On top**, in the flyout's title bar, are grey when off and
@@ -91,15 +94,23 @@ simply keeps the bar full.
 The settings:
 
 - **Update every:** 0.5 to 10 seconds. Default 1.
-- **A bar is full at:** the speeds in MB/s for network down, network up and
-  disk read/write. The defaults are 12.5 MB/s each way for the network
-  (100 Mbps) and 600 MB/s for the disk (SATA III).
+- **Full scale:** the speeds in MB/s at which the network down, network up
+  and disk read/write bars are full. The defaults are 12.5 MB/s each way for
+  the network (100 Mbps) and 600 MB/s for the disk (SATA III).
 - **Start with Windows** starts PerfTray when you sign in. It adds a
   `PerfTray` entry for your user under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which needs no admin
   rights and also appears in Task Manager under Startup apps. If you move the
   exe, run it once from the new place: on every start PerfTray checks the
   entry and points it at itself.
+
+At the bottom of the settings:
+
+- **Check for updates** asks GitHub for the latest release. If there is a
+  newer version, the button turns into **Download**, which opens the release
+  page in your browser: download the zip, exit PerfTray and replace the exe.
+  PerfTray never checks by itself and never downloads anything.
+- **Website** opens [ez2run.com](https://ez2run.com).
 
 There is no Cancel: closing the settings in any way saves them.
 
@@ -118,7 +129,7 @@ Other system tray icons.
 
 ## macOS
 
-Get `PerfTray-1.2.0-mac.zip` from
+Get `PerfTray-1.3.0-mac.zip` from
 [Releases](https://github.com/zhouyi311/performance-monitor/releases). It
 needs macOS 13 or later and runs natively on Apple silicon and Intel Macs.
 Unzip it and drag `PerfTray.app` into Applications.
@@ -131,7 +142,7 @@ It works like the Windows version, with the same bars, colours, flyout,
 settings and first run. The differences:
 
 - **The icon stands its bars up.** The menu bar is short but wide, so the
-  eight bars are vertical, 3 pt wide and 18 pt tall, in the same order from
+  eight bars are vertical, 2 pt wide and 18 pt tall (16 pt in all), in the same order from
   left to right. They fill from the bottom, and the warning zone is at the
   top.
 - **Right-click or Control-click** for Settings and Quit.

@@ -16,6 +16,7 @@
 #include <windowsx.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <winhttp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 // ===================================================================== settings
 // Full-scale values ("a bar is full at") for the bars with no natural 100%.
@@ -245,6 +247,7 @@ static double ReadCounter(PDH_HCOUNTER c, bool takeMax)
 // processors share a core (SMT siblings), from GetLogicalProcessorInformationEx.
 static const int kMaxGroups = 32;
 static short g_coreOf[kMaxGroups * 64]; // logical processor (group*64 + bit) -> physical core, -1 unknown
+static bool g_coreIsE[kMaxGroups * 64]; // physical core -> efficiency core (only on hybrid CPUs)
 static int g_physCores, g_threads, g_pCores, g_eCores;
 static bool g_hybrid;                   // P- and E-cores (different efficiency classes)
 
@@ -283,6 +286,7 @@ static void ReadTopology()
                 }
             }
             if (g_hybrid) (pr.EfficiencyClass == maxClass ? g_pCores : g_eCores)++;
+            if (core < kMaxGroups * 64) g_coreIsE[core] = g_hybrid && pr.EfficiencyClass != maxClass;
             core++;
         }
         g_physCores = core;
@@ -291,15 +295,17 @@ static void ReadTopology()
 }
 
 // Per logical processor, ordered by physical core so that the threads of one core sit
-// next to each other. Only read while the flyout is open.
+// next to each other, P-cores before E-cores. Only read while the flyout is open.
 static const int kMaxCores = 512;
 static double g_cores[kMaxCores];   // %
 static int g_coreLabel[kMaxCores];  // logical processor number (used when the topology is unknown)
 static int g_coreGroup[kMaxCores];  // same value = same physical core
+static char g_coreKind[kMaxCores];  // 'C' (all cores alike), 'P' or 'E' (hybrid CPUs)
 static int g_coreCount;
 
 // Flyout name of entry i: "C0 T0" / "C0 T1" for the threads of a core with SMT, "C3" for a
-// core with one thread. Counted from 0 like Windows and the CPU itself, in the order they appear.
+// core with one thread. On hybrid CPUs the letter is P or E and each kind counts on its own:
+// "P0 T0" ... "P5 T1", then "E0" ... "E7". Counted from 0 like Windows and the CPU itself.
 static void ThreadName(int i, wchar_t* out, size_t len)
 {
     if (g_coreGroup[i] >= 100000) // topology unknown for this one
@@ -307,16 +313,16 @@ static void ThreadName(int i, wchar_t* out, size_t len)
         _snwprintf_s(out, len, _TRUNCATE, L"%d", g_coreLabel[i]);
         return;
     }
-    int core = 0, first = 0;
-    for (int j = 1; j <= i; j++)
-        if (g_coreGroup[j] != g_coreGroup[j - 1])
+    int core = -1, first = 0;
+    for (int j = 0; j <= i; j++)
+        if (j == 0 || g_coreGroup[j] != g_coreGroup[j - 1]) // first thread of a core
         {
-            core++;
+            if (g_coreKind[j] == g_coreKind[i]) core++;
             first = j;
         }
     bool smt = (i + 1 < g_coreCount && g_coreGroup[i + 1] == g_coreGroup[i]) || i > first;
-    if (smt) _snwprintf_s(out, len, _TRUNCATE, L"C%d T%d", core, i - first);
-    else _snwprintf_s(out, len, _TRUNCATE, L"C%d", core);
+    if (smt) _snwprintf_s(out, len, _TRUNCATE, L"%c%d T%d", g_coreKind[i], core, i - first);
+    else _snwprintf_s(out, len, _TRUNCATE, L"%c%d", g_coreKind[i], core);
 }
 
 static void ReadCores()
@@ -337,21 +343,24 @@ static void ReadCores()
         int logical = group * 64 + index;
         int core = (group >= 0 && group < kMaxGroups && index >= 0 && index < 64) ? g_coreOf[logical] : -1;
         int coreKey = core >= 0 ? core : 100000 + logical; // unknown: a core of its own
-        long long key = (long long)coreKey << 20 | logical;
+        char kind = (core >= 0 && g_hybrid) ? (g_coreIsE[core] ? 'E' : 'P') : 'C';
+        long long key = (long long)(kind == 'E') << 40 | (long long)coreKey << 20 | logical;
 
         int j = n++;
-        while (j > 0 && sortKey[j - 1] > key) // insertion sort by (core, logical)
+        while (j > 0 && sortKey[j - 1] > key) // insertion sort by (E after P, core, logical)
         {
             sortKey[j] = sortKey[j - 1];
             g_cores[j] = g_cores[j - 1];
             g_coreLabel[j] = g_coreLabel[j - 1];
             g_coreGroup[j] = g_coreGroup[j - 1];
+            g_coreKind[j] = g_coreKind[j - 1];
             j--;
         }
         sortKey[j] = key;
         g_cores[j] = v;
         g_coreLabel[j] = logical;
         g_coreGroup[j] = coreKey;
+        g_coreKind[j] = kind;
     }
     g_coreCount = n;
 }
@@ -573,6 +582,114 @@ static void FormatTooltip(const Sample& s, wchar_t* out, size_t len)
                  s.cpu, s.ram, s.gpu, vram, dr, dw, nu, nd);
 }
 
+// ===================================================================== update check
+// Only when "Check for updates" is clicked: one HTTPS request for the latest GitHub release.
+// A newer version is not downloaded: the button turns into "Download", which opens the
+// release page in the browser.
+
+#define WIDEN2(x) L##x
+#define WIDEN(x) WIDEN2(x)
+static const wchar_t kVersion[] = WIDEN(PERFTRAY_VERSION);
+static const wchar_t kReleasesUrl[] = L"https://github.com/zhouyi311/performance-monitor/releases/latest";
+static const wchar_t kWebsiteUrl[] = L"https://ez2run.com";
+static const UINT WM_UPDATE_RESULT = WM_APP + 3; // to the dialog: wParam 0 up to date, 1 newer, 2 failed; lParam version
+static volatile LONG g_checking;
+static bool g_updateAvailable;
+
+// "v1.12.3" -> 1, 12, 3 packed into one number that compares like the version.
+static long PackVersion(const char* s)
+{
+    while (*s && (*s < '0' || *s > '9')) s++;
+    int v[3] = {};
+    sscanf_s(s, "%d.%d.%d", &v[0], &v[1], &v[2]);
+    return (long)(v[0] & 0x3FF) << 20 | (long)(v[1] & 0x3FF) << 10 | (v[2] & 0x3FF);
+}
+
+// Finds "tag_name": "..." in the JSON reply; no JSON library needed for one string.
+static bool FindTag(const char* json, char* tag, size_t len)
+{
+    const char* p = strstr(json, "\"tag_name\"");
+    if (!p || !(p = strchr(p + 10, ':')) || !(p = strchr(p, '"'))) return false;
+    const char* e = strchr(++p, '"');
+    if (!e || (size_t)(e - p) >= len) return false;
+    memcpy(tag, p, (size_t)(e - p));
+    tag[e - p] = 0;
+    return true;
+}
+
+// 0 up to date, 1 newer, 2 failed. *latest gets the latest version (packed).
+static int FetchLatest(long* latest)
+{
+    int result = 2;
+    *latest = 0;
+    HINTERNET s = WinHttpOpen(L"PerfTray/" WIDEN(PERFTRAY_VERSION), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET c = s ? WinHttpConnect(s, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", L"/repos/zhouyi311/performance-monitor/releases/latest", nullptr,
+                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
+                    : nullptr;
+    if (r)
+    {
+        WinHttpSetTimeouts(s, 8000, 8000, 8000, 8000);
+        DWORD code = 0, size = sizeof code;
+        if (WinHttpSendRequest(r, L"Accept: application/vnd.github+json\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(r, nullptr) &&
+            WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                                &code, &size, WINHTTP_NO_HEADER_INDEX) &&
+            code == 200)
+        {
+            const DWORD cap = 256 * 1024; // the reply is a few KB; tag_name comes early
+            char* body = static_cast<char*>(malloc(cap + 1));
+            DWORD got = 0, n = 0;
+            while (body && got < cap && WinHttpReadData(r, body + got, cap - got, &n) && n) got += n;
+            char tag[64];
+            if (body)
+            {
+                body[got] = 0;
+                if (FindTag(body, tag, sizeof tag))
+                {
+                    long v = PackVersion(tag), mine = PackVersion(PERFTRAY_VERSION);
+                    result = v > mine ? 1 : 0;
+                    *latest = v;
+                }
+                free(body);
+            }
+        }
+    }
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    return result;
+}
+
+static DWORD WINAPI UpdateThread(void* param)
+{
+    long latest = 0;
+    int result = FetchLatest(&latest);
+    PostMessageW(static_cast<HWND>(param), WM_UPDATE_RESULT, (WPARAM)result, (LPARAM)latest); // fails harmlessly if the dialog is gone
+    InterlockedExchange(&g_checking, 0);
+    return 0;
+}
+
+static void ShowUpdateResult(HWND d, WPARAM result, LPARAM v)
+{
+    wchar_t text[128];
+    if (result == 1)
+    {
+        _snwprintf_s(text, _TRUNCATE, L"Version %ld.%ld.%ld is available.", (long)(v >> 20), (long)((v >> 10) & 0x3FF), (long)(v & 0x3FF));
+        SetDlgItemTextW(d, IDC_CHECK_UPDATE, L"Download");
+        g_updateAvailable = true;
+    }
+    else if (result == 0)
+        _snwprintf_s(text, _TRUNCATE, L"PerfTray %s is the latest version.", kVersion);
+    else
+        wcscpy_s(text, L"Could not check for updates. Please try again later.");
+    SetDlgItemTextW(d, IDC_UPDATE_STATUS, text);
+    EnableWindow(GetDlgItem(d, IDC_CHECK_UPDATE), TRUE);
+}
+
+static void OpenUrl(const wchar_t* url) { ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL); }
+
 // ===================================================================== settings dialog
 
 static HWND g_wnd, g_dlg;
@@ -619,11 +736,40 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         SetNumber(d, IDC_DISK, g_settings.disk);
         g_autoStartWhenOpened = IsAutoStart();
         CheckDlgButton(d, IDC_AUTOSTART, (lp || g_autoStartWhenOpened) ? BST_CHECKED : BST_UNCHECKED);
+        wchar_t ver[48];
+        _snwprintf_s(ver, _TRUNCATE, L"PerfTray %s", kVersion);
+        SetDlgItemTextW(d, IDC_UPDATE_STATUS, ver);
+        g_updateAvailable = false;
         SetForegroundWindow(d);
         return TRUE;
     }
 
+    case WM_UPDATE_RESULT:
+        ShowUpdateResult(d, wp, lp);
+        return TRUE;
+
     case WM_COMMAND:
+        if (LOWORD(wp) == IDC_WEBSITE)
+        {
+            OpenUrl(kWebsiteUrl);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDC_CHECK_UPDATE)
+        {
+            if (g_updateAvailable) OpenUrl(kReleasesUrl);
+            else if (!InterlockedExchange(&g_checking, 1))
+            {
+                HANDLE t = CreateThread(nullptr, 0, UpdateThread, d, 0, nullptr);
+                if (t)
+                {
+                    CloseHandle(t);
+                    SetDlgItemTextW(d, IDC_UPDATE_STATUS, L"Checking for updates...");
+                    EnableWindow(GetDlgItem(d, IDC_CHECK_UPDATE), FALSE);
+                }
+                else InterlockedExchange(&g_checking, 0);
+            }
+            return TRUE;
+        }
         // No Cancel: OK, the close box and Esc (IDCANCEL) all save.
         if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)
         {
@@ -1405,6 +1551,79 @@ static bool WriteFlyout(const wchar_t* dir, const wchar_t* name)
     return ok;
 }
 
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+
+// The settings dialog, opened off-screen and captured.
+static bool WriteDialog(const wchar_t* dir, const wchar_t* name)
+{
+    HWND d = CreateDialogParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc, 0);
+    if (!d) return false;
+    RECT r;
+    GetWindowRect(d, &r);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    SetWindowPos(d, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    for (int i = 0; i < 10; i++) // let the controls paint
+    {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(30);
+    }
+
+    HDC sdc = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(sdc);
+    ReleaseDC(nullptr, sdc);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    uint32_t* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits), nullptr, 0);
+    bool ok = false;
+    if (bmp)
+    {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        PrintWindow(d, mem, PW_RENDERFULLCONTENT);
+        GdiFlush();
+        for (int i = 0; i < w * h; i++) bits[i] |= 0xFF000000u;
+        ok = WriteBmp(dir, name, bits, w, h);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(mem);
+    DestroyWindow(d);
+    g_dlg = nullptr;
+    return ok;
+}
+
+// A made-up 6P+8E CPU (P-cores with two threads each), to check the P/E names.
+static void FakeHybrid()
+{
+    g_hybrid = true;
+    g_pCores = 6;
+    g_eCores = 8;
+    g_physCores = 14;
+    g_threads = 20;
+    g_coreCount = 0;
+    for (int core = 0; core < 14; core++)
+        for (int t = 0; t < (core < 6 ? 2 : 1); t++)
+        {
+            int i = g_coreCount++;
+            g_coreGroup[i] = core;
+            g_coreKind[i] = core < 6 ? 'P' : 'E';
+            g_coreLabel[i] = i;
+            g_cores[i] = (i * 37) % 100;
+        }
+}
+
 static int SelfTest(const wchar_t* dir)
 {
     SHCreateDirectoryExW(nullptr, dir, nullptr); // creates missing parent folders too
@@ -1455,7 +1674,25 @@ static int SelfTest(const wchar_t* dir)
     WriteFlyout(dir, L"flyout.bmp");
     g_pinned = g_onTop = true; // the title bar with both toggles on
     WriteFlyout(dir, L"flyout-pinned.bmp");
+    WriteDialog(dir, L"settings.bmp");
+    FakeHybrid();
+    WriteFlyout(dir, L"flyout-hybrid.bmp");
     DeleteFonts();
+
+    long latest = 0;
+    int r = FetchLatest(&latest);
+    char line[96];
+    int k2 = _snprintf_s(line, _TRUNCATE, "--- update check: %s, latest %ld.%ld.%ld, this %s\r\n",
+                         r == 0 ? "up to date" : (r == 1 ? "newer available" : "failed"), latest >> 20,
+                         (latest >> 10) & 0x3FF, latest & 0x3FF, PERFTRAY_VERSION);
+    wchar_t path2[MAX_PATH * 2];
+    _snwprintf_s(path2, _TRUNCATE, L"%s\\selftest.txt", dir);
+    FILE* fa = nullptr;
+    if (k2 > 0 && _wfopen_s(&fa, path2, L"ab") == 0 && fa)
+    {
+        fwrite(line, 1, (size_t)k2, fa);
+        fclose(fa);
+    }
 
     SamplerClose();
     return 0;
