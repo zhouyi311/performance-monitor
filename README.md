@@ -150,6 +150,8 @@ settings and first run. The differences:
   Move the app to Applications before you tick it.
 - **VRAM:** Apple silicon has no separate video memory. The bar shows the
   memory the GPU is using, out of all the RAM.
+- **Thread names** stay `C0`, `C1` ... on Apple silicon. The CPU row still
+  shows the number of performance and efficiency cores (`8P+4E 12T`).
 - **Settings** are saved in the app's preferences
   (`defaults read io.github.zhouyi311.PerfTray`) under the same names as the
   Windows registry values.
