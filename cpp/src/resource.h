@@ -1,8 +1,8 @@
 #pragma once
 
 // The version, in one place: the VERSIONINFO resource, the settings window and the update check.
-#define PERFTRAY_VERSION     "1.3.0"
-#define PERFTRAY_VERSION_BIN 1,3,0,0
+#define PERFTRAY_VERSION     "1.3.1"
+#define PERFTRAY_VERSION_BIN 1,3,1,0
 
 #define IDI_APP      1   // lowest icon ID = the exe's icon in Explorer
 

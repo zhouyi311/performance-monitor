@@ -24,9 +24,9 @@ Click the icon for a little more detail, including every CPU thread:
 - **Very small and portable.** One 86 KB exe: unzip and run. No installer, no
   runtime to download, no services, no drivers, no admin rights.
 - **Very light.** About 6 MB of memory and about 0.2% of one CPU core.
-- **Plain.** Classic Windows controls, a few settings in the registry, no
-  telemetry and no automatic updates. It goes online only when you click
-  **Check for updates** in its settings.
+- **Plain.** Standard Windows controls in the system's own style, a few
+  settings in the registry, no telemetry and no automatic updates. It goes
+  online only when you click **Check for updates** in its settings.
 
 It is meant for the quick glance: is anything close to full right now? For
 history, per-process detail or temperatures, open Task Manager, Resource
@@ -34,7 +34,7 @@ Monitor or a tool like HWiNFO when you need them.
 
 ## Download
 
-Get `PerfTray-1.3.0-cpp-x64.zip` from
+Get `PerfTray-1.3.1-cpp-x64.zip` from
 [Releases](https://github.com/zhouyi311/performance-monitor/releases), unzip
 it anywhere and run `PerfTray.exe`. It needs Windows 10 or 11, 64-bit, and
 nothing else. The first time it runs, the settings open by themselves, with
@@ -129,7 +129,7 @@ Other system tray icons.
 
 ## macOS
 
-Get `PerfTray-1.3.0-mac.zip` from
+Get `PerfTray-1.3.1-mac.zip` from
 [Releases](https://github.com/zhouyi311/performance-monitor/releases). It
 needs macOS 13 or later and runs natively on Apple silicon and Intel Macs.
 Unzip it and drag `PerfTray.app` into Applications.
