@@ -1262,13 +1262,13 @@ static void SetHover(int h)
 @interface SettingsDelegate : NSObject <NSWindowDelegate>
 - (void)ok:(id)sender;
 - (void)checkForUpdates:(id)sender;
-- (void)website:(id)sender;
+- (void)about:(id)sender;
 - (void)removeSettings:(id)sender;
 @end
 
 static SettingsWindow* g_settingsWin;
 static SettingsDelegate* g_settingsDelegate;
-static NSTextField *g_fInterval, *g_fNetDown, *g_fNetUp, *g_fDisk, *g_updateStatus;
+static NSTextField *g_fInterval, *g_fNetDown, *g_fNetUp, *g_fDisk;
 static NSButton *g_cbAutoStart, *g_btnUpdate;
 static bool g_autoStartWhenOpened; // login items are only touched if the box was changed
 
@@ -1280,6 +1280,7 @@ static bool g_autoStartWhenOpened; // login items are only touched if the box wa
 static NSString* const kReleasesUrl = @"https://github.com/zhouyi311/performance-monitor/releases/latest";
 static NSString* const kLatestApi = @"https://api.github.com/repos/zhouyi311/performance-monitor/releases/latest";
 static NSString* const kWebsiteUrl = @"https://ez2run.com";
+static NSString* const kGitHubUrl = @"https://github.com/zhouyi311/performance-monitor";
 static bool g_updateAvailable, g_checking;
 
 static NSString* AppVersion()
@@ -1319,22 +1320,52 @@ static void FetchLatest(void (^done)(NSString* tag))
                                      }] resume];
 }
 
+// The result shows on the button itself: "Download 1.5.0" (opens the release page), "Up to Date",
+// or "Check Failed" (a click tries again).
 static void ShowUpdateResult(NSString* tag)
 {
     g_checking = false;
     if (!g_settingsWin) return; // closed meanwhile
     g_btnUpdate.enabled = YES;
     if (!tag)
-        g_updateStatus.stringValue = @"Could not check for updates. Please try again later.";
+        g_btnUpdate.title = @"Check Failed";
     else if (PackVersion(tag) > PackVersion(AppVersion()))
     {
         NSString* v = [tag hasPrefix:@"v"] ? [tag substringFromIndex:1] : tag;
-        g_updateStatus.stringValue = [NSString stringWithFormat:@"Version %@ is available.", v];
-        g_btnUpdate.title = @"Download";
+        g_btnUpdate.title = [NSString stringWithFormat:@"Download %@", v];
         g_updateAvailable = true;
     }
     else
-        g_updateStatus.stringValue = [NSString stringWithFormat:@"PerfTray %@ is the latest version.", AppVersion()];
+        g_btnUpdate.title = @"Up to Date";
+}
+
+// About: the standard panel (icon, name, version) with two sentences and the links.
+static void ShowAbout()
+{
+    NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+    ps.alignment = NSTextAlignmentCenter;
+    NSDictionary* base = @{
+        NSFontAttributeName : [NSFont systemFontOfSize:11],
+        NSForegroundColorAttributeName : [NSColor labelColor],
+        NSParagraphStyleAttributeName : ps
+    };
+    NSMutableAttributedString* t = [[NSMutableAttributedString alloc]
+        initWithString:@"CPU, memory, GPU, disk and network load as small bars in the menu bar. "
+                       @"Free and open source under the MIT license.\n\n"
+            attributes:base];
+    auto link = [&](NSString* text, NSString* url) {
+        NSMutableDictionary* a = [base mutableCopy];
+        a[NSLinkAttributeName] = [NSURL URLWithString:url];
+        [t appendAttributedString:[[NSAttributedString alloc] initWithString:text attributes:a]];
+    };
+    link(@"ez2run.com", kWebsiteUrl);
+    [t appendAttributedString:[[NSAttributedString alloc] initWithString:@"     " attributes:base]];
+    link(@"GitHub", kGitHubUrl);
+    [NSApp activateIgnoringOtherApps:YES];
+    [NSApp orderFrontStandardAboutPanelWithOptions:@{
+        NSAboutPanelOptionCredits : t,
+        NSAboutPanelOptionVersion : @"" // no "(build)" after the version
+    }];
 }
 
 static void OpenUrl(NSString* url) { [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]]; }
@@ -1350,11 +1381,11 @@ static void OpenUrl(NSString* url) { [[NSWorkspace sharedWorkspace] openURL:[NSU
     }
     if (g_checking) return;
     g_checking = true;
-    g_updateStatus.stringValue = @"Checking for updates…";
+    g_btnUpdate.title = @"Checking…";
     g_btnUpdate.enabled = NO;
     FetchLatest(^(NSString* tag) { ShowUpdateResult(tag); });
 }
-- (void)website:(id)sender { OpenUrl(kWebsiteUrl); }
+- (void)about:(id)sender { ShowAbout(); }
 // Removes the saved settings (the plist in ~/Library/Preferences) and the login item, then quits.
 - (void)removeSettings:(id)sender
 {
@@ -1375,7 +1406,7 @@ static void OpenUrl(NSString* url) { [[NSWorkspace sharedWorkspace] openURL:[NSU
 - (void)windowWillClose:(NSNotification*)n
 {
     g_settingsWin = nil;
-    g_fInterval = g_fNetDown = g_fNetUp = g_fDisk = g_updateStatus = nil;
+    g_fInterval = g_fNetDown = g_fNetUp = g_fDisk = nil;
     g_cbAutoStart = g_btnUpdate = nil;
 }
 @end
@@ -1459,12 +1490,12 @@ static NSButton* AddButton(NSView* v, NSString* title, SEL action, CGFloat x, CG
 static void BuildSettingsWindow(bool firstRun)
 {
     {
-        const CGFloat W = 520, H = 292, fx = 150, ux = 228;
+        const CGFloat W = 380, H = 292, fx = 150, ux = 228;
         g_settingsWin = [[SettingsWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
                                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                                             backing:NSBackingStoreBuffered
                                                               defer:NO];
-        g_settingsWin.title = @"PerfTray Settings";
+        g_settingsWin.title = [NSString stringWithFormat:@"PerfTray %@", AppVersion()];
         g_settingsWin.releasedWhenClosed = NO;
         if (!g_settingsDelegate) g_settingsDelegate = [[SettingsDelegate alloc] init];
         g_settingsWin.delegate = g_settingsDelegate;
@@ -1493,14 +1524,12 @@ static void BuildSettingsWindow(bool firstRun)
         g_cbAutoStart.state = (firstRun || g_autoStartWhenOpened) ? NSControlStateValueOn : NSControlStateValueOff;
         [v addSubview:g_cbAutoStart];
 
-        g_updateStatus = AddLabel(v, [NSString stringWithFormat:@"PerfTray %@", AppVersion()], 16, 204, W - 32);
-        g_updateStatus.textColor = [NSColor secondaryLabelColor];
         g_updateAvailable = g_checking = false;
+        g_btnUpdate = AddButton(v, @"Check for Updates", @selector(checkForUpdates:), 16, 200, 150);
+        AddButton(v, @"Remove Settings…", @selector(removeSettings:), NSMaxX(g_btnUpdate.frame) + 8, 200, 150);
 
         const CGFloat by = H - 16 - 28;
-        g_btnUpdate = AddButton(v, @"Check for Updates", @selector(checkForUpdates:), 16, by, 150);
-        NSButton* web = AddButton(v, @"Website", @selector(website:), NSMaxX(g_btnUpdate.frame) + 8, by, 90);
-        AddButton(v, @"Remove Settings…", @selector(removeSettings:), NSMaxX(web.frame) + 8, by, 0);
+        AddButton(v, @"About", @selector(about:), 16, by, 80);
         NSButton* ok = AddButton(v, @"OK", @selector(ok:), W - 16 - 80, by, 80);
         ok.keyEquivalent = @"\r";
 
@@ -1781,12 +1810,26 @@ static int SelfTest(const char* dirArg)
 
     // The settings window, drawn without showing it.
     BuildSettingsWindow(false);
-    NSView* sv = g_settingsWin.contentView;
+    NSView* sv = g_settingsWin.contentView.superview ?: g_settingsWin.contentView; // with the title bar
     NSBitmapImageRep* srep = [sv bitmapImageRepForCachingDisplayInRect:sv.bounds];
     [sv cacheDisplayInRect:sv.bounds toBitmapImageRep:srep];
     [[srep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
         writeToFile:[dir stringByAppendingPathComponent:@"settings.png"]
          atomically:YES];
+
+    // The About panel.
+    ShowAbout();
+    for (NSWindow* w in NSApp.windows)
+        if (w != g_settingsWin && w != g_panel && w.visible && w.contentView)
+        {
+            NSView* av = w.contentView.superview ?: w.contentView;
+            NSBitmapImageRep* arep = [av bitmapImageRepForCachingDisplayInRect:av.bounds];
+            [av cacheDisplayInRect:av.bounds toBitmapImageRep:arep];
+            [[arep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+                writeToFile:[dir stringByAppendingPathComponent:@"about.png"]
+                 atomically:YES];
+            break;
+        }
 
     // A made-up M1-like CPU: E-cores numbered first by the system, shown after the P-cores.
     g_hybrid = true;

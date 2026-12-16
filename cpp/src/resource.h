@@ -13,9 +13,8 @@
 #define IDC_DISK     1003
 #define IDC_AUTOSTART 1004
 #define IDC_INTERVAL 1005
-#define IDC_UPDATE_STATUS 1006
 #define IDC_CHECK_UPDATE  1007
-#define IDC_WEBSITE       1008
+#define IDC_ABOUT         1008
 #define IDC_PORTABLE      1009
 #define IDC_REMOVE        1010
 

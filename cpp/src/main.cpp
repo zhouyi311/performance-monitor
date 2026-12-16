@@ -12,6 +12,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <shlobj.h>
 #include <windowsx.h>
 #include <pdh.h>
@@ -32,6 +33,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "comctl32.lib")
 
 // ===================================================================== settings
 // Full-scale values ("a bar is full at") for the bars with no natural 100%.
@@ -719,6 +721,7 @@ static void FormatTooltip(const Sample& s, wchar_t* out, size_t len)
 static const wchar_t kVersion[] = WIDEN(PERFTRAY_VERSION);
 static const wchar_t kReleasesUrl[] = L"https://github.com/zhouyi311/performance-monitor/releases/latest";
 static const wchar_t kWebsiteUrl[] = L"https://ez2run.com";
+static const wchar_t kGitHubUrl[] = L"https://github.com/zhouyi311/performance-monitor";
 static const UINT WM_UPDATE_RESULT = WM_APP + 3; // to the dialog: wParam 0 up to date, 1 newer, 2 failed; lParam version
 static volatile LONG g_checking;
 static bool g_updateAvailable;
@@ -798,22 +801,22 @@ static DWORD WINAPI UpdateThread(void* param)
     return 0;
 }
 
+// The result shows on the button itself: "Download 1.5.0" (opens the release page), "Up to date",
+// or "Check failed" (a click tries again).
 static void ShowUpdateResult(HWND d, WPARAM result, LPARAM v)
 {
-    wchar_t text[128];
+    wchar_t text[64];
     if (result == 1)
     {
-        _snwprintf_s(text, _TRUNCATE, L"Version %ld.%ld.%ld is available.", (long)(v >> 20), (long)((v >> 10) & 0x3FF), (long)(v & 0x3FF));
-        SetDlgItemTextW(d, IDC_CHECK_UPDATE, L"Download");
+        _snwprintf_s(text, _TRUNCATE, L"Download %ld.%ld.%ld", (long)(v >> 20), (long)((v >> 10) & 0x3FF), (long)(v & 0x3FF));
         g_updateAvailable = true;
     }
-    else if (result == 0)
-        _snwprintf_s(text, _TRUNCATE, L"PerfTray %s is the latest version.", kVersion);
     else
-        wcscpy_s(text, L"Could not check for updates. Please try again later.");
-    SetDlgItemTextW(d, IDC_UPDATE_STATUS, text);
+        wcscpy_s(text, result == 0 ? L"Up to date" : L"Check failed");
+    SetDlgItemTextW(d, IDC_CHECK_UPDATE, text);
     EnableWindow(GetDlgItem(d, IDC_CHECK_UPDATE), TRUE);
 }
+
 
 static void OpenUrl(const wchar_t* url) { ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL); }
 
@@ -842,6 +845,49 @@ static bool GetNumber(HWND d, int id, double* out)
     return true;
 }
 
+static const wchar_t* g_aboutShotDir; // self-test: capture the About box into this folder
+static bool g_aboutShotOk;
+static bool CaptureWindow(HWND d, const wchar_t* dir, const wchar_t* name);
+
+static HRESULT CALLBACK AboutCallback(HWND h, UINT note, WPARAM wp, LPARAM lp, LONG_PTR)
+{
+    if (note == TDN_HYPERLINK_CLICKED) OpenUrl(reinterpret_cast<const wchar_t*>(lp));
+    if (g_aboutShotDir && note == TDN_CREATED)
+        SetWindowPos(h, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (g_aboutShotDir && note == TDN_TIMER && wp >= 600) // ms since it opened: painted by now
+    {
+        RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        g_aboutShotOk = CaptureWindow(h, g_aboutShotDir, L"about.bmp");
+        g_aboutShotDir = nullptr;
+        SendMessageW(h, TDM_CLICK_BUTTON, IDOK, 0);
+    }
+    return S_OK;
+}
+
+// About: the version, two sentences and the links, in a system task dialog.
+static void ShowAbout(HWND owner)
+{
+    wchar_t title[48], text[512];
+    _snwprintf_s(title, _TRUNCATE, L"PerfTray %s", kVersion);
+    _snwprintf_s(text, _TRUNCATE,
+                 L"CPU, memory, GPU, disk and network load as small bars in the system tray. "
+                 L"Free and open source under the MIT license.\n\n"
+                 L"<a href=\"%s\">ez2run.com</a>     <a href=\"%s\">GitHub</a>",
+                 kWebsiteUrl, kGitHubUrl);
+    TASKDIALOGCONFIG c = { sizeof c };
+    c.hwndParent = owner;
+    c.hInstance = g_inst;
+    c.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW |
+                (g_aboutShotDir ? TDF_CALLBACK_TIMER : 0);
+    c.pszWindowTitle = L"About PerfTray";
+    c.pszMainIcon = MAKEINTRESOURCEW(IDI_APP);
+    c.pszMainInstruction = title;
+    c.pszContent = text;
+    c.dwCommonButtons = TDCBF_OK_BUTTON;
+    c.pfCallback = AboutCallback;
+    TaskDialogIndirect(&c, nullptr, nullptr, nullptr);
+}
+
 // lp: nonzero on first run, where "Start with Windows" starts ticked.
 static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -864,9 +910,9 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         g_autoStartWhenOpened = IsAutoStart();
         CheckDlgButton(d, IDC_AUTOSTART, (lp || g_autoStartWhenOpened) ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(d, IDC_PORTABLE, g_portable ? BST_CHECKED : BST_UNCHECKED);
-        wchar_t ver[48];
-        _snwprintf_s(ver, _TRUNCATE, L"PerfTray %s", kVersion);
-        SetDlgItemTextW(d, IDC_UPDATE_STATUS, ver);
+        wchar_t title[48];
+        _snwprintf_s(title, _TRUNCATE, L"PerfTray %s", kVersion);
+        SetWindowTextW(d, title);
         g_updateAvailable = false;
         SetForegroundWindow(d);
         return TRUE;
@@ -877,9 +923,9 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
 
     case WM_COMMAND:
-        if (LOWORD(wp) == IDC_WEBSITE)
+        if (LOWORD(wp) == IDC_ABOUT)
         {
-            OpenUrl(kWebsiteUrl);
+            ShowAbout(d);
             return TRUE;
         }
         if (LOWORD(wp) == IDC_REMOVE)
@@ -904,7 +950,7 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
                 if (t)
                 {
                     CloseHandle(t);
-                    SetDlgItemTextW(d, IDC_UPDATE_STATUS, L"Checking for updates...");
+                    SetDlgItemTextW(d, IDC_CHECK_UPDATE, L"Checking...");
                     EnableWindow(GetDlgItem(d, IDC_CHECK_UPDATE), FALSE);
                 }
                 else InterlockedExchange(&g_checking, 0);
@@ -1837,25 +1883,12 @@ static bool WriteFlyout(const wchar_t* dir, const wchar_t* name)
 #define PW_RENDERFULLCONTENT 0x00000002
 #endif
 
-// The settings dialog, opened off-screen and captured.
-static bool WriteDialog(const wchar_t* dir, const wchar_t* name)
+// A window (moved off-screen beforehand) as a BMP.
+static bool CaptureWindow(HWND d, const wchar_t* dir, const wchar_t* name)
 {
-    HWND d = CreateDialogParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc, 0);
-    if (!d) return false;
     RECT r;
     GetWindowRect(d, &r);
     int w = r.right - r.left, h = r.bottom - r.top;
-    SetWindowPos(d, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    for (int i = 0; i < 10; i++) // let the controls paint
-    {
-        MSG m;
-        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
-        {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-        Sleep(30);
-    }
 
     HDC sdc = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(sdc);
@@ -1874,6 +1907,22 @@ static bool WriteDialog(const wchar_t* dir, const wchar_t* name)
     {
         HGDIOBJ old = SelectObject(mem, bmp);
         PrintWindow(d, mem, PW_RENDERFULLCONTENT);
+        // Link controls (the About box's text) are left out of that: drawn again on top.
+        struct Ctx { HDC dc; RECT win; } ctx = { mem, r };
+        EnumChildWindows(d, [](HWND c, LPARAM p) -> BOOL {
+            wchar_t cls[16];
+            const Ctx* x = reinterpret_cast<const Ctx*>(p);
+            if (IsWindowVisible(c) && GetClassNameW(c, cls, _countof(cls)) && !wcscmp(cls, L"SysLink"))
+            {
+                RECT cr;
+                GetWindowRect(c, &cr);
+                POINT old;
+                SetViewportOrgEx(x->dc, cr.left - x->win.left, cr.top - x->win.top, &old);
+                PrintWindow(c, x->dc, 0);
+                SetViewportOrgEx(x->dc, old.x, old.y, nullptr);
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
         GdiFlush();
         for (int i = 0; i < w * h; i++) bits[i] |= 0xFF000000u;
         ok = WriteBmp(dir, name, bits, w, h);
@@ -1881,6 +1930,31 @@ static bool WriteDialog(const wchar_t* dir, const wchar_t* name)
         DeleteObject(bmp);
     }
     DeleteDC(mem);
+    return ok;
+}
+
+static void PumpMessages()
+{
+    for (int i = 0; i < 10; i++) // let the controls paint
+    {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(30);
+    }
+}
+
+// The settings dialog, opened off-screen and captured.
+static bool WriteDialog(const wchar_t* dir, const wchar_t* name)
+{
+    HWND d = CreateDialogParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc, 0);
+    if (!d) return false;
+    SetWindowPos(d, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    PumpMessages();
+    bool ok = CaptureWindow(d, dir, name);
     DestroyWindow(d);
     g_dlg = nullptr;
     return ok;
@@ -1964,6 +2038,8 @@ static int SelfTest(const wchar_t* dir)
     g_compact = g_overlay = false;
     g_hover = kHoverNone;
     WriteDialog(dir, L"settings.bmp");
+    g_aboutShotDir = dir;
+    ShowAbout(nullptr);
     FakeHybrid();
     WriteFlyout(dir, L"flyout-hybrid.bmp");
     DeleteFonts();
