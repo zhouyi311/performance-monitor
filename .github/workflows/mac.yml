@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel # TEMP: arm64 runners short of capacity; revert before merging
     steps:
       - uses: actions/checkout@v4
 
