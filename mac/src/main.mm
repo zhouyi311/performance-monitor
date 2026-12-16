@@ -25,6 +25,8 @@
 static void HideFlyout();
 static void TogglePin();
 static void ToggleOnTop();
+static void ToggleCompact();
+static void MouseOver(bool inside);
 static int HoverAt(NSPoint p);
 static void SetHover(int h);
 static void PaintFlyout(NSSize size, CGFloat scale);
@@ -51,6 +53,7 @@ static const double kBytesPerMB = 1000000.0;
 static Settings g_settings;
 
 static NSUserDefaults* Defaults() { return [NSUserDefaults standardUserDefaults]; }
+static bool g_noSave; // after Remove Settings nothing is written any more
 
 static NSTimeInterval IntervalSec(const Settings& s)
 {
@@ -84,6 +87,7 @@ static bool SettingsSaved()
 
 static void SaveSettings(const Settings& s)
 {
+    if (g_noSave) return;
     NSUserDefaults* d = Defaults();
     [d setDouble:s.netDown forKey:@"NetDownMax"];
     [d setDouble:s.netUp forKey:@"NetUpMax"];
@@ -582,14 +586,18 @@ static NSString* FormatTooltip(const Sample& s)
 
 // ===================================================================== flyout
 // Click on the menu bar icon: a small dark panel under it. It closes when it loses focus, on Esc,
-// or when the icon is clicked again. Its title bar holds two toggles, grey when off and white
+// or when the icon is clicked again. Its title bar holds three toggles, grey when off and white
 // bold when on:
-//   Pin     keeps it open: it no longer closes on losing focus and can be dragged by the
-//           title bar. Esc or a click on the icon still closes it.
-//   On top  keeps a pinned flyout above other windows.
-// Both toggles, the position, and whether a pinned flyout is open are remembered; a flyout that
+//   Compact  bars only: no text, no frames, half the width. There is no title bar; the toggles
+//            appear as icons over the top-right corner while the mouse is over the flyout, and
+//            go 1 s after it leaves.
+//   On top   keeps a pinned flyout above other windows.
+//   Pin      keeps it open: it no longer closes on losing focus and can be dragged from
+//            anywhere. Esc or a click on the icon still closes it.
+// The toggles, the position, and whether a pinned flyout is open are remembered; a flyout that
 // was pinned and open when PerfTray quit opens again at start.
-// Body: plain bars, label left and value right, no warning zone.
+// Body: plain bars, label left and value right, no warning zone. Threads are yellow-green, a
+// shade apart from the CPU total.
 //
 //   CPU (total)                  1 bar
 //   threads                      4 per row
@@ -603,14 +611,17 @@ static NSFont *g_font, *g_fontBold;
 static Sample g_last;            // latest reading, drawn by the flyout
 static double g_flyoutHiddenAt;  // to tell "click that closed it" from "click to open"
 
-static bool g_pinned, g_onTop;
+static bool g_pinned, g_onTop, g_compact;
 static bool g_flyoutWasOpen;     // read at start: pinned and open when PerfTray last quit
 static bool g_hasFlyoutPos;
 static CGFloat g_flyoutX, g_flyoutTop; // top-left of a pinned flyout, screen coordinates (y up)
-static NSRect g_rcPin, g_rcOnTop;      // title-bar toggles, view coordinates (y down)
+static NSRect g_rcCompact, g_rcOnTop, g_rcPin; // toggles, view coordinates (y down)
 static CGFloat g_titleH;
-enum { kHoverNone, kHoverOnTop, kHoverPin };
+enum { kHoverNone, kHoverCompact, kHoverOnTop, kHoverPin };
 static int g_hover;
+static bool g_overlay;           // compact: the toggles are showing
+static NSTimer* g_overlayTimer;  // hides them 1 s after the mouse leaves
+static const uint32_t kThreadColor = 0xA8D84C; // yellow-green: CPU's family, apart from the total
 
 // Dark panel colours.
 static const uint32_t kPanelBg = 0x202020;
@@ -650,6 +661,19 @@ static const char* const kIconPinned[kIconSize] = { // filled head
     ".....#.....",
     ".....#.....",
     ".....#.....",
+    "...........",
+};
+static const char* const kIconCompact[kIconSize] = { // bars only
+    "...........",
+    "#########..",
+    "...........",
+    "#####......",
+    "...........",
+    "###########",
+    "...........",
+    "######.....",
+    "...........",
+    "########...",
     "...........",
 };
 static const char* const kIconOnTop[kIconSize] = { // arrow up to a bar
@@ -713,14 +737,20 @@ static void DrawPixelIcon(const char* const rows[], CGFloat x, CGFloat y, uint32
             if (rows[r][col] == '#') NSRectFill(NSMakeRect(x + col, y + r, 1, 1));
 }
 
-// Inside of a bar (no frame): dark track, coloured fill, label left, value right.
-static void DrawBar(NSRect r, double frac, uint32_t rgb, NSString* label, NSString* value, CGFloat textPad, CGFloat scale)
+// Dark track with the coloured fill.
+static void DrawLevel(NSRect r, double frac, uint32_t rgb, CGFloat scale)
 {
     FillSolid(r, kCellTrack);
     if (!(frac > 0)) frac = 0;
     if (frac > 1) frac = 1;
     CGFloat w = round(frac * r.size.width * scale) / scale; // whole pixels
     if (w > 0) FillSolid(NSMakeRect(r.origin.x, r.origin.y, w, r.size.height), FillColor(rgb));
+}
+
+// Inside of a bar (no frame): the level, label left, value right.
+static void DrawBar(NSRect r, double frac, uint32_t rgb, NSString* label, NSString* value, CGFloat textPad, CGFloat scale)
+{
+    DrawLevel(r, frac, rgb, scale);
     NSRect t = NSInsetRect(r, textPad, 0);
     CGFloat vw = value.length ? TextWidth(value, g_font) + textPad : 0;
     DrawString(value, t, g_font, kCellText, kRight);
@@ -735,46 +765,121 @@ static void DrawCell(NSRect r, double frac, uint32_t rgb, NSString* label, NSStr
     DrawBar(NSInsetRect(r, 1, 1), frac, rgb, label, value, textPad, scale);
 }
 
-// Title bar: "PerfTray" on the left, [On top] | [Pin] on the right, then a 1 pt line.
-// Also sets g_titleH, g_rcOnTop and g_rcPin for hit-testing.
+// Title bar: "PerfTray" on the left, [Compact] | [On top] | [Pin] on the right, then a 1 pt
+// line. Also sets g_titleH and the toggle rectangles for hit-testing.
 static void TitleBar(bool draw, CGFloat W, CGFloat pad, CGFloat gap, CGFloat rowH)
 {
     const CGFloat iconGap = 4, btnPad = 5, sepPad = 2;
     g_titleH = rowH + 2 * gap;
 
-    // Measured in bold, so a toggle keeps its size when it switches on.
-    CGFloat pinW = TextWidth(@"Pin", g_fontBold), topW = TextWidth(@"On top", g_fontBold), sepW = TextWidth(@"|", g_font);
-    const CGFloat top = gap, h = g_titleH - 2 * gap;
+    struct Toggle { NSRect* rc; NSString* text; const char* const* icon; bool on; int id; };
+    const Toggle toggles[] = { // right to left
+        { &g_rcPin, @"Pin", g_pinned ? kIconPinned : kIconPin, g_pinned, kHoverPin },
+        { &g_rcOnTop, @"On top", kIconOnTop, g_onTop, kHoverOnTop },
+        { &g_rcCompact, @"Compact", kIconCompact, g_compact, kHoverCompact },
+    };
+    const int n = 3;
+    const CGFloat sepW = TextWidth(@"|", g_font), top = gap, h = g_titleH - 2 * gap;
     CGFloat right = W - pad + btnPad; // the text lines up with the bars; the hover box may overhang
-    CGFloat bw = 2 * btnPad + kIconSize + iconGap + pinW;
-    g_rcPin = NSMakeRect(right - bw, top, bw, h);
-    const CGFloat sepRight = NSMinX(g_rcPin) - sepPad, sepLeft = sepRight - sepW;
-    right = sepLeft - sepPad;
-    bw = 2 * btnPad + kIconSize + iconGap + topW;
-    g_rcOnTop = NSMakeRect(right - bw, top, bw, h);
+    CGFloat sepLeft[n] = {};
+    for (int i = 0; i < n; i++)
+    {
+        // Measured in bold, so a toggle keeps its size when it switches on.
+        CGFloat bw = 2 * btnPad + kIconSize + iconGap + TextWidth(toggles[i].text, g_fontBold);
+        *toggles[i].rc = NSMakeRect(right - bw, top, bw, h);
+        sepLeft[i] = NSMinX(*toggles[i].rc) - sepPad - sepW;
+        right = sepLeft[i] - sepPad;
+    }
     if (!draw) return;
 
-    DrawString(@"PerfTray", NSMakeRect(pad, 0, NSMinX(g_rcOnTop) - pad, g_titleH), g_font, kTitleText, kLeft);
-    DrawString(@"|", NSMakeRect(sepLeft, 0, sepW, g_titleH), g_font, kSeparator, kCenter);
-
-    auto toggle = [&](NSRect r, bool on, bool hover, const char* const* icon, NSString* text) {
-        if (hover) FillSolid(r, kToggleHover);
-        uint32_t c = on ? kToggleOn : kToggleOff;
+    DrawString(@"PerfTray", NSMakeRect(pad, 0, NSMinX(*toggles[n - 1].rc) - pad, g_titleH), g_font, kTitleText, kLeft);
+    for (int i = 0; i < n; i++)
+    {
+        const Toggle& tg = toggles[i];
+        NSRect r = *tg.rc;
+        if (i < n - 1) DrawString(@"|", NSMakeRect(sepLeft[i], 0, sepW, g_titleH), g_font, kSeparator, kCenter);
+        if (g_hover == tg.id) FillSolid(r, kToggleHover);
+        uint32_t c = tg.on ? kToggleOn : kToggleOff;
         CGFloat ix = r.origin.x + btnPad, iy = r.origin.y + floor((r.size.height - kIconSize) / 2);
-        DrawPixelIcon(icon, ix, iy, c);
+        DrawPixelIcon(tg.icon, ix, iy, c);
         CGFloat tx = ix + kIconSize + iconGap;
-        DrawString(text, NSMakeRect(tx, r.origin.y, NSMaxX(r) - tx, r.size.height), on ? g_fontBold : g_font, c, kLeft);
-    };
-    toggle(g_rcOnTop, g_onTop, g_hover == kHoverOnTop, kIconOnTop, @"On top");
-    toggle(g_rcPin, g_pinned, g_hover == kHoverPin, g_pinned ? kIconPinned : kIconPin, @"Pin");
+        DrawString(tg.text, NSMakeRect(tx, r.origin.y, NSMaxX(r) - tx, r.size.height), tg.on ? g_fontBold : g_font, c, kLeft);
+    }
 
     FillSolid(NSMakeRect(0, g_titleH - 1, W, 1), kCellFrame);
+}
+
+// Compact: the three toggles as icons in a box over the top-right corner (inside the 1 pt
+// border), while g_overlay.
+static void Overlay(bool draw, CGFloat W)
+{
+    const CGFloat btnPad = 4, bw = kIconSize + 2 * btnPad, right = W - 1, top = 1;
+    g_rcPin = NSMakeRect(right - bw, top, bw, bw);
+    g_rcOnTop = NSMakeRect(right - 2 * bw, top, bw, bw);
+    g_rcCompact = NSMakeRect(right - 3 * bw, top, bw, bw);
+    if (!draw || !g_overlay) return;
+
+    FillSolid(NSMakeRect(NSMinX(g_rcCompact) - 1, top, 3 * bw + 1, bw + 1), kCellFrame); // 1 pt line left and below
+    FillSolid(NSMakeRect(NSMinX(g_rcCompact), top, 3 * bw, bw), kPanelBg);
+    auto icon = [&](NSRect r, int id, bool on, const char* const* rows) {
+        if (g_hover == id) FillSolid(r, kToggleHover);
+        DrawPixelIcon(rows, r.origin.x + btnPad, r.origin.y + btnPad, on ? kToggleOn : kToggleOff);
+    };
+    icon(g_rcCompact, kHoverCompact, g_compact, kIconCompact);
+    icon(g_rcOnTop, kHoverOnTop, g_onTop, kIconOnTop);
+    icon(g_rcPin, kHoverPin, g_pinned, g_pinned ? kIconPinned : kIconPin);
+}
+
+// Compact body: the same rows as bars only, 4 pt tall and 1 pt apart, 3 pt between groups, no
+// frames, half the width.
+static CGFloat CompactLayout(bool draw, CGFloat scale, CGFloat* width)
+{
+    const CGFloat barH = 4, gap = 1, groupGap = 3, pad = 1 + groupGap, W = 160, inner = W - 2 * pad;
+    *width = W;
+    g_titleH = 0;
+
+    double f[kBars];
+    Fractions(g_last, g_settings, f);
+    CGFloat y = pad;
+    auto row = [&](int cols, int col, double frac, uint32_t rgb) {
+        if (!draw) return;
+        CGFloat cw = floor((inner - (cols - 1) * gap) / cols);
+        NSRect r = NSMakeRect(pad + col * (cw + gap), y, cw, barH);
+        if (col == cols - 1) r.size.width = pad + inner - r.origin.x;
+        DrawLevel(r, frac, rgb, scale);
+    };
+
+    row(1, 0, f[0], kBarColors[0]); // CPU
+    y += barH + gap;
+    std::vector<int> order = CpuOrder(g_coreLoad.size());
+    int n = (int)order.size();
+    for (int d = 0; d < n; d++)
+    {
+        row(4, d % 4, g_coreLoad[(size_t)order[(size_t)d]] / 100, kThreadColor);
+        if (d % 4 == 3 || d == n - 1) y += barH + gap;
+    }
+    y += groupGap - gap;
+    for (int i = 1; i <= 3; i++) // RAM, GPU, VRAM
+    {
+        row(1, 0, f[i], kBarColors[i]);
+        y += barH + (i < 3 ? gap : groupGap);
+    }
+    row(2, 0, f[4], kBarColors[4]); // Disk R | W
+    row(2, 1, f[5], kBarColors[5]);
+    y += barH + gap;
+    row(2, 0, f[6], kBarColors[6]); // Net up | down
+    row(2, 1, f[7], kBarColors[7]);
+    y += barH + pad;
+
+    Overlay(draw, W); // last: it covers the bars
+    return y;
 }
 
 // Lays out (and, with draw, paints) the flyout into the current (flipped) context.
 // Returns the height; *width gets the width. Points.
 static CGFloat FlyoutLayout(bool draw, CGFloat scale, CGFloat* width)
 {
+    if (g_compact) return CompactLayout(draw, scale, width);
     const CGFloat pad = 8, gap = 4, groupGap = 10, textPad = 5, W = 320, inner = W - 2 * pad;
     const CGFloat rowH = LineHeight(g_font) + 6;
     *width = W;
@@ -812,7 +917,7 @@ static CGFloat FlyoutLayout(bool draw, CGFloat scale, CGFloat* width)
     {
         int i = order[(size_t)d];
         label = ThreadName(i);
-        row(4, d % 4, g_coreLoad[(size_t)i] / 100, kBarColors[0]);
+        row(4, d % 4, g_coreLoad[(size_t)i] / 100, kThreadColor);
         if (d % 4 == 3 || d == n - 1) y += rowH + gap;
     }
     y += groupGap - gap;
@@ -887,15 +992,25 @@ static void PaintFlyout(NSSize size, CGFloat scale)
                                                          owner:self
                                                       userInfo:nil]];
 }
-- (void)mouseMoved:(NSEvent*)e { SetHover(HoverAt([self convertPoint:e.locationInWindow fromView:nil])); }
-- (void)mouseExited:(NSEvent*)e { SetHover(kHoverNone); }
+- (void)mouseMoved:(NSEvent*)e
+{
+    MouseOver(true);
+    SetHover(HoverAt([self convertPoint:e.locationInWindow fromView:nil]));
+}
+- (void)mouseEntered:(NSEvent*)e { MouseOver(true); }
+- (void)mouseExited:(NSEvent*)e
+{
+    SetHover(kHoverNone);
+    MouseOver(false);
+}
 - (void)mouseDown:(NSEvent*)e
 {
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
     int hit = HoverAt(p);
     if (hit == kHoverPin) TogglePin();
     else if (hit == kHoverOnTop) ToggleOnTop();
-    else if (g_pinned && p.y < g_titleH) [self.window performWindowDragWithEvent:e]; // pinned: the title bar drags
+    else if (hit == kHoverCompact) ToggleCompact();
+    else if (g_pinned) [self.window performWindowDragWithEvent:e]; // pinned: drag it from anywhere but the toggles
 }
 - (void)keyDown:(NSEvent*)e
 {
@@ -919,6 +1034,7 @@ static void LoadFlyoutState()
     NSUserDefaults* d = Defaults();
     g_pinned = [d boolForKey:@"FlyoutPinned"];
     g_onTop = [d boolForKey:@"FlyoutOnTop"];
+    g_compact = [d boolForKey:@"FlyoutCompact"];
     g_flyoutWasOpen = [d boolForKey:@"FlyoutOpen"];
     if ([d objectForKey:@"FlyoutX"] && [d objectForKey:@"FlyoutY"])
     {
@@ -930,9 +1046,11 @@ static void LoadFlyoutState()
 
 static void SaveFlyoutState()
 {
+    if (g_noSave) return;
     NSUserDefaults* d = Defaults();
     [d setBool:g_pinned forKey:@"FlyoutPinned"];
     [d setBool:g_onTop forKey:@"FlyoutOnTop"];
+    [d setBool:g_compact forKey:@"FlyoutCompact"];
     [d setBool:(g_pinned && g_panel.visible) forKey:@"FlyoutOpen"];
 }
 
@@ -942,6 +1060,7 @@ static void SaveFlyoutPos()
     g_flyoutX = r.origin.x;
     g_flyoutTop = NSMaxY(r);
     g_hasFlyoutPos = true;
+    if (g_noSave) return;
     [Defaults() setInteger:lround(g_flyoutX) forKey:@"FlyoutX"];
     [Defaults() setInteger:lround(g_flyoutTop) forKey:@"FlyoutY"];
 }
@@ -965,6 +1084,9 @@ static void HideFlyout()
     [g_panel orderOut:nil];
     g_flyoutHiddenAt = Now();
     g_hover = kHoverNone;
+    g_overlay = false;
+    [g_overlayTimer invalidate];
+    g_overlayTimer = nil;
     SaveFlyoutState();
 }
 
@@ -1052,10 +1174,57 @@ static void ToggleOnTop()
     g_view.needsDisplay = YES;
 }
 
+// Switching size keeps the top-left corner where it is, unless the panel would then stick out
+// of the screen.
+static void ToggleCompact()
+{
+    g_compact = !g_compact;
+    g_overlay = g_compact; // the mouse is over the flyout
+    g_hover = kHoverNone;
+    NSRect fr = g_panel.frame;
+    CGFloat w = 0, h = FlyoutLayout(false, 2, &w);
+    CGFloat x = fr.origin.x, top = NSMaxY(fr);
+    NSRect wa = (g_panel.screen ?: [NSScreen mainScreen]).visibleFrame;
+    if (x > NSMaxX(wa) - w) x = NSMaxX(wa) - w;
+    if (x < NSMinX(wa)) x = NSMinX(wa);
+    if (top - h < NSMinY(wa)) top = NSMinY(wa) + h;
+    if (top > NSMaxY(wa)) top = NSMaxY(wa);
+    [g_panel setFrame:NSMakeRect(x, top - h, w, h) display:NO];
+    if (g_pinned) SaveFlyoutPos();
+    SaveFlyoutState();
+    g_view.needsDisplay = YES;
+}
+
+// Compact: the toggles show while the mouse is over the flyout and go 1 s after it leaves.
+static void MouseOver(bool inside)
+{
+    [g_overlayTimer invalidate];
+    g_overlayTimer = nil;
+    if (!g_compact) return;
+    if (inside)
+    {
+        if (!g_overlay)
+        {
+            g_overlay = true;
+            g_view.needsDisplay = YES;
+        }
+        return;
+    }
+    if (!g_overlay) return;
+    g_overlayTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:NO block:^(NSTimer* t) {
+        (void)t;
+        g_overlayTimer = nil;
+        g_overlay = false;
+        g_view.needsDisplay = YES;
+    }];
+}
+
 static int HoverAt(NSPoint p)
 {
+    if (g_compact && !g_overlay) return kHoverNone;
     if (NSPointInRect(p, g_rcPin)) return kHoverPin;
     if (NSPointInRect(p, g_rcOnTop)) return kHoverOnTop;
+    if (NSPointInRect(p, g_rcCompact)) return kHoverCompact;
     return kHoverNone;
 }
 
@@ -1094,6 +1263,7 @@ static void SetHover(int h)
 - (void)ok:(id)sender;
 - (void)checkForUpdates:(id)sender;
 - (void)website:(id)sender;
+- (void)removeSettings:(id)sender;
 @end
 
 static SettingsWindow* g_settingsWin;
@@ -1185,6 +1355,22 @@ static void OpenUrl(NSString* url) { [[NSWorkspace sharedWorkspace] openURL:[NSU
     FetchLatest(^(NSString* tag) { ShowUpdateResult(tag); });
 }
 - (void)website:(id)sender { OpenUrl(kWebsiteUrl); }
+// Removes the saved settings (the plist in ~/Library/Preferences) and the login item, then quits.
+- (void)removeSettings:(id)sender
+{
+    NSAlert* a = [[NSAlert alloc] init];
+    a.messageText = @"Remove PerfTray's settings and its login item, then quit?";
+    a.informativeText = @"PerfTray starts with the default settings next time. To remove it completely, move "
+                        @"PerfTray to the Trash afterwards.";
+    [a addButtonWithTitle:@"Remove and Quit"];
+    [a addButtonWithTitle:@"Cancel"];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    g_noSave = true;
+    NSString* bid = [NSBundle mainBundle].bundleIdentifier;
+    if (bid) [Defaults() removePersistentDomainForName:bid];
+    SetAutoStart(false);
+    [NSApp terminate:nil];
+}
 - (BOOL)windowShouldClose:(NSWindow*)w { return TrySaveSettings(); }
 - (void)windowWillClose:(NSNotification*)n
 {
@@ -1273,7 +1459,7 @@ static NSButton* AddButton(NSView* v, NSString* title, SEL action, CGFloat x, CG
 static void BuildSettingsWindow(bool firstRun)
 {
     {
-        const CGFloat W = 380, H = 292, fx = 150, ux = 228;
+        const CGFloat W = 520, H = 292, fx = 150, ux = 228;
         g_settingsWin = [[SettingsWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
                                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                                             backing:NSBackingStoreBuffered
@@ -1313,7 +1499,8 @@ static void BuildSettingsWindow(bool firstRun)
 
         const CGFloat by = H - 16 - 28;
         g_btnUpdate = AddButton(v, @"Check for Updates", @selector(checkForUpdates:), 16, by, 150);
-        AddButton(v, @"Website", @selector(website:), NSMaxX(g_btnUpdate.frame) + 8, by, 90);
+        NSButton* web = AddButton(v, @"Website", @selector(website:), NSMaxX(g_btnUpdate.frame) + 8, by, 90);
+        AddButton(v, @"Remove Settings…", @selector(removeSettings:), NSMaxX(web.frame) + 8, by, 0);
         NSButton* ok = AddButton(v, @"OK", @selector(ok:), W - 16 - 80, by, 80);
         ok.keyEquivalent = @"\r";
 
@@ -1584,6 +1771,13 @@ static int SelfTest(const char* dirArg)
     WriteFlyout(dir, @"flyout.png", 2);
     g_pinned = g_onTop = true; // the title bar with both toggles on
     WriteFlyout(dir, @"flyout-pinned.png", 2);
+    g_compact = true;
+    WriteFlyout(dir, @"flyout-compact.png", 2);
+    g_overlay = true; // the mouse over it
+    g_hover = kHoverOnTop;
+    WriteFlyout(dir, @"flyout-compact-hover.png", 2);
+    g_compact = g_overlay = false;
+    g_hover = kHoverNone;
 
     // The settings window, drawn without showing it.
     BuildSettingsWindow(false);
