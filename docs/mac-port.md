@@ -29,7 +29,7 @@ real Mac.
 | Disk read and write | PDH `PhysicalDisk` | IOKit `IOBlockStorageDriver` statistics, bytes read and written, difference between readings |
 | Network up and down | PDH `Network Interface` | `sysctl` `NET_RT_IFLIST2` for 64-bit byte counters. `getifaddrs` gives 32-bit counters that wrap |
 | Flyout | Win32 popup window, GDI | `NSPanel`, CoreGraphics. Pin = floating panel level |
-| Settings | Registry, `HKCU\Software\PerfTray` | `NSUserDefaults` |
+| Settings | `PerfTray.ini` in `%APPDATA%\PerfTray` or next to the exe | `NSUserDefaults` |
 | Start at login | `HKCU\...\Run` | `SMAppService` login item (macOS 13 and later) |
 
 ## Code layout

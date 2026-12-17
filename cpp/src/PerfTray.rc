@@ -52,6 +52,7 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "PerfTray"
             VALUE "FileVersion", PERFTRAY_VERSION
+            VALUE "LegalCopyright", "Copyright © 2026 ez2run.com"
             VALUE "ProductName", "PerfTray"
             VALUE "ProductVersion", PERFTRAY_VERSION
         END

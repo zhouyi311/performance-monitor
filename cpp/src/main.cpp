@@ -1,6 +1,7 @@
 // PerfTray, C++ / Win32 version.
-// Same icon, tooltip, menu, settings dialog and saved settings as the .NET version (frozen at
-// 1.0.2), plus the click flyout with per-core CPU and the update-interval setting.
+// Same icon, tooltip, menu and settings as the .NET version (frozen at 1.0.2), plus the click
+// flyout with per-core CPU, the update-interval setting, and settings kept in PerfTray.ini
+// (the .NET version's registry settings are moved there once).
 
 #ifndef UNICODE
 #define UNICODE
@@ -824,7 +825,7 @@ static void OpenUrl(const wchar_t* url) { ShellExecuteW(nullptr, L"open", url, n
 
 static HWND g_wnd, g_dlg;
 static HINSTANCE g_inst;
-static bool g_autoStartWhenOpened; // the registry is only touched if the box was changed
+static bool g_autoStartWhenOpened; // the Run entry is only touched if the box was changed
 
 static void SetNumber(HWND d, int id, double v)
 {
@@ -852,6 +853,10 @@ static bool CaptureWindow(HWND d, const wchar_t* dir, const wchar_t* name);
 static HRESULT CALLBACK AboutCallback(HWND h, UINT note, WPARAM wp, LPARAM lp, LONG_PTR)
 {
     if (note == TDN_HYPERLINK_CLICKED) OpenUrl(reinterpret_cast<const wchar_t*>(lp));
+    if (note == TDN_CREATED) // the PerfTray icon in the title bar (there is none in the box itself)
+        SendMessageW(h, WM_SETICON, ICON_SMALL,
+                     (LPARAM)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                        GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     if (g_aboutShotDir && note == TDN_CREATED)
         SetWindowPos(h, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     if (g_aboutShotDir && note == TDN_TIMER && wp >= 600) // ms since it opened: painted by now
@@ -864,14 +869,13 @@ static HRESULT CALLBACK AboutCallback(HWND h, UINT note, WPARAM wp, LPARAM lp, L
     return S_OK;
 }
 
-// About: the version, two sentences and the links, in a system task dialog.
+// About: the version, one sentence and the links, in a system task dialog.
 static void ShowAbout(HWND owner)
 {
     wchar_t title[48], text[512];
     _snwprintf_s(title, _TRUNCATE, L"PerfTray %s", kVersion);
     _snwprintf_s(text, _TRUNCATE,
-                 L"CPU, memory, GPU, disk and network load as small bars in the system tray. "
-                 L"Free and open source under the MIT license.\n\n"
+                 L"CPU, memory, GPU, disk and network load as small bars in the system tray.\n\n"
                  L"<a href=\"%s\">ez2run.com</a>     <a href=\"%s\">GitHub</a>",
                  kWebsiteUrl, kGitHubUrl);
     TASKDIALOGCONFIG c = { sizeof c };
@@ -880,7 +884,6 @@ static void ShowAbout(HWND owner)
     c.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW |
                 (g_aboutShotDir ? TDF_CALLBACK_TIMER : 0);
     c.pszWindowTitle = L"About PerfTray";
-    c.pszMainIcon = MAKEINTRESOURCEW(IDI_APP);
     c.pszMainInstruction = title;
     c.pszContent = text;
     c.dwCommonButtons = TDCBF_OK_BUTTON;

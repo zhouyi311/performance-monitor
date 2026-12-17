@@ -37,7 +37,7 @@ static bool TrySaveSettings();
 // ===================================================================== settings
 // Full-scale values ("a bar is full at") for the bars with no natural 100%.
 // MB/s, 1 MB = 1,000,000 bytes. A reading above it fills the bar.
-// Stored in the app's user defaults under the same names as the Windows registry values
+// Stored in the app's user defaults under the same names as in the Windows PerfTray.ini
 // (defaults read <bundle id>). No saved settings = first run.
 
 struct Settings
@@ -1339,7 +1339,7 @@ static void ShowUpdateResult(NSString* tag)
         g_btnUpdate.title = @"Up to Date";
 }
 
-// About: the standard panel (icon, name, version) with two sentences and the links.
+// About: the standard panel (icon, name, version) with one sentence and the links.
 static void ShowAbout()
 {
     NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
@@ -1350,8 +1350,7 @@ static void ShowAbout()
         NSParagraphStyleAttributeName : ps
     };
     NSMutableAttributedString* t = [[NSMutableAttributedString alloc]
-        initWithString:@"CPU, memory, GPU, disk and network load as small bars in the menu bar. "
-                       @"Free and open source under the MIT license.\n\n"
+        initWithString:@"CPU, memory, GPU, disk and network load as small bars in the menu bar.\n\n"
             attributes:base];
     auto link = [&](NSString* text, NSString* url) {
         NSMutableDictionary* a = [base mutableCopy];
@@ -1364,6 +1363,7 @@ static void ShowAbout()
     [NSApp activateIgnoringOtherApps:YES];
     [NSApp orderFrontStandardAboutPanelWithOptions:@{
         NSAboutPanelOptionCredits : t,
+        NSAboutPanelOptionApplicationIcon : [[NSWorkspace sharedWorkspace] iconForFile:[NSBundle mainBundle].bundlePath],
         NSAboutPanelOptionVersion : @"" // no "(build)" after the version
     }];
 }
