@@ -22,7 +22,7 @@ real Mac.
 |---|---|---|
 | Icon | Tray, `Shell_NotifyIcon` | Menu bar, `NSStatusItem`, image updated each tick |
 | CPU, total and per core | PDH `% Processor Utility` | `host_processor_info`: tick counts per core, difference between two readings |
-| Cores and threads, P/E | `GetLogicalProcessorInformationEx` | `sysctl` `hw.physicalcpu`, `hw.logicalcpu`; Apple Silicon P/E from `hw.perflevel0.*` / `hw.perflevel1.*` |
+| Cores and threads, P/E | `GetLogicalProcessorInformationEx` | `sysctl` `hw.physicalcpu`, `hw.logicalcpu`; Apple Silicon core kinds from `hw.perflevelN.name` / `.physicalcpu` (counts only: no documented per-thread kind, so threads stay C0, C1 ...) |
 | RAM | `GlobalMemoryStatusEx` | `host_statistics64` (`vm_statistics64`) and `hw.memsize` |
 | GPU | PDH `GPU Engine` | IOKit `IOAccelerator` → `PerformanceStatistics` → device utilization. Not a documented API, but widely used |
 | VRAM | PDH `GPU Adapter Memory` | IOAccelerator `PerformanceStatistics`: `In use system memory` (or `vramUsedBytes`). Total from `VRAM,totalMB`; Apple Silicon has unified memory, so the GPU's memory in use is measured against all of the RAM |

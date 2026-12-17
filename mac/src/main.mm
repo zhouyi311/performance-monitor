@@ -178,10 +178,13 @@ static void ReadCpu()
     vm_deallocate(mach_task_self(), (vm_address_t)info, infoCount * sizeof(integer_t));
 }
 
-// CPU topology, read once: physical cores, threads, P and E cores (Apple silicon).
+// CPU topology, read once: physical cores, threads, and on Apple silicon the kinds of cores as
+// macOS names them (hw.perflevelN.name: "Super", "Performance", "Efficiency"), e.g. "8P+4E" or
+// "6S+12P". Which logical CPU is which kind is not shown: macOS has no documented way to tell,
+// and the device tree differs from chip to chip, so threads are named C0, C1 ... everywhere.
 // Logical processors are numbered so that the threads of one core are next to each other.
-static int g_physCores, g_threads, g_pCores, g_eCores, g_threadsPerCore = 1;
-static bool g_hybrid;
+static int g_physCores, g_threads, g_threadsPerCore = 1;
+static NSString* g_coreKinds; // "8P+4E", nil if not hybrid or a level has no known name
 
 static int SysctlInt(const char* name)
 {
@@ -190,91 +193,43 @@ static int SysctlInt(const char* name)
     return sysctlbyname(name, &v, &len, nullptr, 0) == 0 ? v : 0;
 }
 
+static NSString* SysctlString(const char* name)
+{
+    char buf[64] = {};
+    size_t len = sizeof buf - 1;
+    return sysctlbyname(name, buf, &len, nullptr, 0) == 0 ? @(buf) : nil;
+}
+
 static void ReadTopology()
 {
     g_physCores = SysctlInt("hw.physicalcpu");
     g_threads = SysctlInt("hw.logicalcpu");
     if (g_physCores > 0 && g_threads > g_physCores && g_threads % g_physCores == 0)
         g_threadsPerCore = g_threads / g_physCores;
-    if (SysctlInt("hw.nperflevels") >= 2) // perflevel0 = fastest
+    int levels = SysctlInt("hw.nperflevels"); // perflevel0 = fastest
+    if (levels < 2) return;
+    NSMutableArray<NSString*>* parts = [NSMutableArray array];
+    for (int i = 0; i < levels; i++)
     {
-        g_pCores = SysctlInt("hw.perflevel0.physicalcpu");
-        g_eCores = SysctlInt("hw.perflevel1.physicalcpu");
-        g_hybrid = g_pCores > 0 && g_eCores > 0;
+        char key[48];
+        snprintf(key, sizeof key, "hw.perflevel%d.name", i);
+        NSString* name = SysctlString(key);
+        snprintf(key, sizeof key, "hw.perflevel%d.physicalcpu", i);
+        int n = SysctlInt(key);
+        NSString* letter = [name isEqualToString:@"Super"]         ? @"S"
+                           : [name isEqualToString:@"Performance"] ? @"P"
+                           : [name isEqualToString:@"Efficiency"]  ? @"E"
+                                                                   : nil;
+        if (!letter || n <= 0) return; // unknown: no guessing, the row shows "12C" instead
+        [parts addObject:[NSString stringWithFormat:@"%d%@", n, letter]];
     }
-}
-
-// Apple silicon: which logical CPUs are P- and E-cores, from the device tree
-// (IODeviceTree:/cpus/cpuN, "cluster-type" = "P" or "E"). Empty if unknown or not hybrid.
-static std::vector<char> g_cpuKind;
-
-static void ReadCoreKinds()
-{
-    if (!g_hybrid || g_threads <= 0) return;
-    std::vector<char> kind((size_t)g_threads, 0);
-    io_registry_entry_t cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus");
-    if (!cpus) return;
-    io_iterator_t it = 0;
-    if (IORegistryEntryGetChildIterator(cpus, kIODeviceTreePlane, &it) == KERN_SUCCESS)
-    {
-        for (io_registry_entry_t e; (e = IOIteratorNext(it));)
-        {
-            NSData* type = CFBridgingRelease(IORegistryEntryCreateCFProperty(e, CFSTR("cluster-type"), kCFAllocatorDefault, 0));
-            NSData* idData = CFBridgingRelease(IORegistryEntryCreateCFProperty(e, CFSTR("logical-cpu-id"), kCFAllocatorDefault, 0));
-            int id = -1;
-            if ([idData isKindOfClass:[NSData class]] && idData.length >= 4)
-            {
-                uint32_t v;
-                memcpy(&v, idData.bytes, 4);
-                id = (int)v;
-            }
-            else
-            {
-                io_name_t name;
-                if (IORegistryEntryGetName(e, name) == KERN_SUCCESS) sscanf(name, "cpu%d", &id);
-            }
-            char k = ([type isKindOfClass:[NSData class]] && type.length) ? ((const char*)type.bytes)[0] : 0;
-            if (id >= 0 && id < g_threads && (k == 'P' || k == 'E')) kind[(size_t)id] = k;
-            IOObjectRelease(e);
-        }
-        IOObjectRelease(it);
-    }
-    IOObjectRelease(cpus);
-
-    int e = 0;
-    for (char k : kind)
-    {
-        if (!k) return; // incomplete: keep the plain C names
-        if (k == 'E') e++;
-    }
-    if (e == g_eCores) g_cpuKind = kind;
-}
-
-// Flyout order: P-cores first, then E-cores (Apple silicon numbers its E-cores first).
-static std::vector<int> CpuOrder(size_t n)
-{
-    std::vector<int> order;
-    for (int pass = 0; pass < 2; pass++)
-        for (size_t i = 0; i < n; i++)
-        {
-            bool isE = i < g_cpuKind.size() && g_cpuKind[i] == 'E';
-            if (isE == (pass == 1)) order.push_back((int)i);
-        }
-    return order;
+    g_coreKinds = [parts componentsJoinedByString:@"+"];
 }
 
 // Flyout name of logical processor i: "C0 T0" / "C0 T1" with Hyper-Threading (Intel), "C3" for a
-// core with one thread. On Apple silicon with known P/E cores: "P0" ... and "E0" ..., each kind
-// counted on its own. Counted from 0 like the system.
+// core with one thread. Counted from 0 like the system.
 static NSString* ThreadName(int i)
 {
-    if ((size_t)i < g_cpuKind.size())
-    {
-        int n = 0;
-        for (int j = 0; j < i; j++)
-            if (g_cpuKind[(size_t)j] == g_cpuKind[(size_t)i]) n++;
-        return [NSString stringWithFormat:@"%c%d", g_cpuKind[(size_t)i], n];
-    }
     if (g_threadsPerCore > 1)
         return [NSString stringWithFormat:@"C%d T%d", i / g_threadsPerCore, i % g_threadsPerCore];
     return [NSString stringWithFormat:@"C%d", i];
@@ -851,12 +806,11 @@ static CGFloat CompactLayout(bool draw, CGFloat scale, CGFloat* width)
 
     row(1, 0, f[0], kBarColors[0]); // CPU
     y += barH + gap;
-    std::vector<int> order = CpuOrder(g_coreLoad.size());
-    int n = (int)order.size();
-    for (int d = 0; d < n; d++)
+    int n = (int)g_coreLoad.size();
+    for (int i = 0; i < n; i++)
     {
-        row(4, d % 4, g_coreLoad[(size_t)order[(size_t)d]] / 100, kThreadColor);
-        if (d % 4 == 3 || d == n - 1) y += barH + gap;
+        row(4, i % 4, g_coreLoad[(size_t)i] / 100, kThreadColor);
+        if (i % 4 == 3 || i == n - 1) y += barH + gap;
     }
     y += groupGap - gap;
     for (int i = 1; i <= 3; i++) // RAM, GPU, VRAM
@@ -901,24 +855,22 @@ static CGFloat FlyoutLayout(bool draw, CGFloat scale, CGFloat* width)
         DrawCell(r, frac, rgb, label, value, textPad, scale);
     };
 
-    // CPU total ("CPU  8C 16T", or "CPU  6P+4E 10T" on Apple silicon)
-    if (g_hybrid) label = [NSString stringWithFormat:@"CPU   %dP+%dE  %dT", g_pCores, g_eCores, g_threads];
+    // CPU total ("CPU  8C 16T", or "CPU  8P+4E 12T" / "CPU  6S+12P 18T" on Apple silicon)
+    if (g_coreKinds) label = [NSString stringWithFormat:@"CPU   %@  %dT", g_coreKinds, g_threads];
     else if (g_physCores) label = [NSString stringWithFormat:@"CPU   %dC  %dT", g_physCores, g_threads];
     else label = @"CPU";
     value = [NSString stringWithFormat:@"%.0f%%", s.cpu];
     row(1, 0, f[0], kBarColors[0]);
     y += rowH + gap;
 
-    // Threads, 4 per row: just the name ("C0 T1", "P0", "E0"); the bar length shows the load.
+    // Threads, 4 per row: just the name ("C0", "C0 T1"); the bar length shows the load.
     value = @"";
-    std::vector<int> order = CpuOrder(g_coreLoad.size());
-    int n = (int)order.size();
-    for (int d = 0; d < n; d++)
+    int n = (int)g_coreLoad.size();
+    for (int i = 0; i < n; i++)
     {
-        int i = order[(size_t)d];
         label = ThreadName(i);
-        row(4, d % 4, g_coreLoad[(size_t)i] / 100, kThreadColor);
-        if (d % 4 == 3 || d == n - 1) y += rowH + gap;
+        row(4, i % 4, g_coreLoad[(size_t)i] / 100, kThreadColor);
+        if (i % 4 == 3 || i == n - 1) y += rowH + gap;
     }
     y += groupGap - gap;
 
@@ -1607,7 +1559,6 @@ static AppDelegate* g_delegate;
 
     LoadSettings(g_settings);
     ReadTopology();
-    ReadCoreKinds();
     SamplerInit();
     CreateFonts();
     LoadFlyoutState();
@@ -1766,7 +1717,6 @@ static int SelfTest(const char* dirArg)
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     [NSApplication sharedApplication];
     ReadTopology();
-    ReadCoreKinds();
     SamplerInit();
 
     Settings st; // defaults
@@ -1778,7 +1728,7 @@ static int SelfTest(const char* dirArg)
         SamplerRead(s);
         [text appendFormat:@"--- sample %d\n%@\n", i + 1, FormatTooltip(s)];
     }
-    [text appendFormat:@"--- topology: %d cores (%d P, %d E), %d threads, %d per core\n", g_physCores, g_pCores, g_eCores,
+    [text appendFormat:@"--- topology: %d cores (%@), %d threads, %d per core\n", g_physCores, g_coreKinds ?: @"one kind",
                        g_threads, g_threadsPerCore];
     [text appendFormat:@"--- per-thread load (%zu):", g_coreLoad.size()];
     for (size_t i = 0; i < g_coreLoad.size(); i++) [text appendFormat:@" %@=%.0f%%", ThreadName((int)i), g_coreLoad[i]];
@@ -1831,13 +1781,12 @@ static int SelfTest(const char* dirArg)
             break;
         }
 
-    // A made-up M1-like CPU: E-cores numbered first by the system, shown after the P-cores.
-    g_hybrid = true;
-    g_pCores = g_eCores = 4;
-    g_physCores = g_threads = 8;
+    // A made-up M5 Max-like CPU: the kinds as macOS names them, threads plain C names.
+    g_coreKinds = @"6S+12P";
+    g_physCores = g_threads = 18;
     g_threadsPerCore = 1;
-    g_cpuKind = { 'E', 'E', 'E', 'E', 'P', 'P', 'P', 'P' };
-    g_coreLoad = { 5, 10, 15, 20, 90, 70, 50, 30 };
+    g_coreLoad.assign(18, 0);
+    for (size_t i = 0; i < 18; i++) g_coreLoad[i] = (double)((i * 37) % 100);
     WriteFlyout(dir, @"flyout-hybrid.png", 2);
 
     // The update check, as the button runs it.

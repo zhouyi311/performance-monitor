@@ -175,8 +175,11 @@ settings and first run. The differences:
   Move the app to Applications before you tick it.
 - **VRAM:** Apple silicon has no separate video memory. The bar shows the
   memory the GPU is using, out of all the RAM.
-- **Thread names** stay `C0`, `C1` ... on Apple silicon. The CPU row still
-  shows the number of performance and efficiency cores (`8P+4E 12T`).
+- **Thread names** stay `C0`, `C1` ... on Apple silicon: macOS has no
+  documented way to tell which thread runs on which kind of core. The CPU row
+  shows the kinds as macOS names them: `8P+4E 12T` (performance and
+  efficiency) up to M4, `4S+6E` or `6S+12P` (super, performance, efficiency)
+  on M5 chips.
 - **Settings** are saved in the app's preferences
   (`defaults read io.github.zhouyi311.PerfTray`) under the same names as in
   the Windows `PerfTray.ini`. A Mac app can't write inside its own bundle, so
