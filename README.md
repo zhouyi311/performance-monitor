@@ -14,6 +14,10 @@ Click the icon for a little more detail, including every CPU thread:
 
 ![PerfTray flyout](docs/flyout.png)
 
+Or switch it to **Compact**: the same bars, without the text, at half the width.
+
+![PerfTray compact flyout](docs/flyout-compact.png)
+
 ## Why
 
 - **Takes up one tray icon.** No window, no widget, no gadget, and no taskbar
@@ -21,11 +25,11 @@ Click the icon for a little more detail, including every CPU thread:
 - **Always on.** Glance at the corner of the screen to see CPU, RAM, GPU,
   VRAM, disk and network, updated every second. Hover over the icon for exact
   numbers, or click it for per-thread CPU.
-- **Very small and portable.** One 86 KB exe: unzip and run. No installer, no
+- **Very small and portable.** One 94 KB exe: unzip and run. No installer, no
   runtime to download, no services, no drivers, no admin rights.
 - **Very light.** About 6 MB of memory and about 0.2% of one CPU core.
 - **Plain.** Standard Windows controls in the system's own style, a few
-  settings in the registry, no telemetry and no automatic updates. It goes
+  settings in one INI file, no telemetry and no automatic updates. It goes
   online only when you click **Check for updates** in its settings.
 
 It is meant for the quick glance: is anything close to full right now? For
@@ -34,16 +38,17 @@ Monitor or a tool like HWiNFO when you need them.
 
 ## Download
 
-Get `PerfTray-1.3.1-cpp-x64.zip` from
+Get `PerfTray-1.4.0-cpp-x64.zip` from
 [Releases](https://github.com/zhouyi311/performance-monitor/releases), unzip
 it anywhere and run `PerfTray.exe`. It needs Windows 10 or 11, 64-bit, and
 nothing else. The first time it runs, the settings open by themselves, with
 **Start with Windows** already ticked.
 
-PerfTray is portable: there is no installer. It writes nothing outside your
-own registry branch: its settings under `HKCU\Software\PerfTray` and, if
-Start with Windows is ticked, one entry under
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+PerfTray is portable: there is no installer. It writes two things at most:
+its settings file, `PerfTray.ini` (in `%APPDATA%\PerfTray`, or next to the exe
+if you choose), and, if Start with Windows is ticked, one entry under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. **Remove settings...**
+deletes both.
 
 ## The icon
 
@@ -79,16 +84,24 @@ simply keeps the bar full.
   from 0 like Windows does: `C0 T0` and `C0 T1` are the two threads of the
   first core. On CPUs with performance and efficiency cores the letter says
   which kind it is, and each kind counts on its own: `P0 T0` ... `P5 T1`, then
-  `E0` ... `E7`, P-cores first. The flyout updates while it is open and closes when you click
+  `E0` ... `E7`, P-cores first. Thread bars are yellow-green, a shade apart
+  from the CPU total. The flyout updates while it is open and closes when you click
   anywhere else, press Esc or click the icon again. While it is closed,
   per-thread data is not read at all.
-- **Pin** and **On top**, in the flyout's title bar, are grey when off and
-  white bold when on. Pin keeps the flyout open when you click elsewhere and
-  lets you drag it by its title bar to anywhere on the screen. On top keeps a
-  pinned flyout above other windows. A pinned flyout still closes with Esc or
-  a click on the tray icon. PerfTray remembers both toggles and where you
-  left the flyout, and a flyout that was pinned and open when PerfTray exited
-  opens again the next time it starts.
+- **Compact**, **On top** and **Pin**, in the flyout's title bar, are grey
+  when off and white bold when on.
+  - **Compact** shows only the bars: 4 px tall, no text, no frames, half the
+    width. It has no title bar: the three toggles appear as icons over the
+    top-right corner while the mouse is over the flyout, and go a second
+    after it leaves. Switching keeps the flyout's top-left corner in place.
+  - **Pin** keeps the flyout open when you click elsewhere and lets you drag
+    it from anywhere to anywhere on the screen. A pinned flyout still closes
+    with Esc or a click on the tray icon.
+  - **On top** keeps a pinned flyout above other windows.
+
+  PerfTray remembers the toggles and where you left the flyout, and a flyout
+  that was pinned and open when PerfTray exited opens again the next time it
+  starts.
 - **Right-click** for Settings and Exit.
 
 The settings:
@@ -103,25 +116,37 @@ The settings:
   rights and also appears in Task Manager under Startup apps. If you move the
   exe, run it once from the new place: on every start PerfTray checks the
   entry and points it at itself.
+- **Keep settings next to PerfTray.exe** moves `PerfTray.ini` from
+  `%APPDATA%\PerfTray` into the exe's folder, so the settings travel with it.
+  If that folder can't be written to, such as `C:\Program Files`, the
+  settings stay in AppData. PerfTray uses the file next to the exe whenever
+  there is one, so you can also make it portable by putting an empty
+  `PerfTray.ini` there yourself.
 
-At the bottom of the settings:
+Below them:
 
-- **Check for updates** asks GitHub for the latest release. If there is a
-  newer version, the button turns into **Download**, which opens the release
-  page in your browser: download the zip, exit PerfTray and replace the exe.
-  PerfTray never checks by itself and never downloads anything.
-- **Website** opens [ez2run.com](https://ez2run.com).
+- **Check for updates** asks GitHub for the latest release and shows the
+  answer on the button: **Up to date**, **Check failed** (click to try again)
+  or **Download 1.x.x**, which opens the release page in your browser:
+  download the zip, exit PerfTray and replace the exe. PerfTray never checks
+  by itself and never downloads anything.
+- **Remove settings...** deletes the settings file and the Start with Windows
+  entry, then exits. PerfTray starts with the default settings next time. To
+  remove it completely, delete the exe afterwards.
+- **About** shows the version, with links to
+  [ez2run.com](https://ez2run.com) and this repository.
 
 There is no Cancel: closing the settings in any way saves them.
 
-Settings are saved in the registry under `HKCU\Software\PerfTray` as the
-values `UpdateSeconds`, `NetDownMax`, `NetUpMax` and `DiskMax`. The flyout's
-state is kept next to them as `FlyoutPinned`, `FlyoutOnTop`, `FlyoutOpen`,
-`FlyoutX` and `FlyoutY`. If there are no saved settings, PerfTray treats the
-start as its first run and opens the settings.
+The settings file has one `[PerfTray]` section with `UpdateSeconds`,
+`NetDownMax`, `NetUpMax` and `DiskMax`, and the flyout's state as
+`FlyoutPinned`, `FlyoutOnTop`, `FlyoutCompact`, `FlyoutOpen`, `FlyoutX` and
+`FlyoutY`. If there are no saved settings, PerfTray treats the start as its
+first run and opens the settings.
 
-To remove PerfTray completely, untick Start with Windows, exit it, delete
-`HKCU\Software\PerfTray` and delete the exe.
+Versions up to 1.3.1 kept their settings in the registry under
+`HKCU\Software\PerfTray`. The first time 1.4.0 starts, it moves them into
+`PerfTray.ini` and deletes that key.
 
 On Windows 11, new tray icons start in the overflow (^) area. Drag the icon
 onto the taskbar, or turn it on under Settings > Personalization > Taskbar >
@@ -129,7 +154,7 @@ Other system tray icons.
 
 ## macOS
 
-Get `PerfTray-1.3.1-mac.zip` from
+Get `PerfTray-1.4.0-mac.zip` from
 [Releases](https://github.com/zhouyi311/performance-monitor/releases). It
 needs macOS 13 or later and runs natively on Apple silicon and Intel Macs.
 Unzip it and drag `PerfTray.app` into Applications.
@@ -150,11 +175,16 @@ settings and first run. The differences:
   Move the app to Applications before you tick it.
 - **VRAM:** Apple silicon has no separate video memory. The bar shows the
   memory the GPU is using, out of all the RAM.
-- **Thread names** stay `C0`, `C1` ... on Apple silicon. The CPU row still
-  shows the number of performance and efficiency cores (`8P+4E 12T`).
+- **Thread names** stay `C0`, `C1` ... on Apple silicon: macOS has no
+  documented way to tell which thread runs on which kind of core. The CPU row
+  shows the kinds as macOS names them: `8P+4E 12T` (performance and
+  efficiency) up to M4, `4S+6E` or `6S+12P` (super, performance, efficiency)
+  on M5 chips.
 - **Settings** are saved in the app's preferences
-  (`defaults read io.github.zhouyi311.PerfTray`) under the same names as the
-  Windows registry values.
+  (`defaults read io.github.zhouyi311.PerfTray`) under the same names as in
+  the Windows `PerfTray.ini`. A Mac app can't write inside its own bundle, so
+  there is no option to keep them next to the app. **Remove Settings...**
+  deletes them and the login item, then quits.
 
 On MacBooks with a notch, menu bar icons that don't fit are hidden. Hold ⌘
 and drag PerfTray toward the right of the menu bar to keep it visible.
@@ -169,8 +199,9 @@ Forms and GDI+ load before PerfTray does anything. It is kept as a
 reference that is easier to read and change. Its last build is in the
 [1.0.2 release](https://github.com/zhouyi311/performance-monitor/releases/tag/v1.0.2).
 
-Both versions share the same settings and the same Start with Windows entry,
-and only one runs at a time.
+Both versions share the same Start with Windows entry, and only one runs at a
+time. The .NET version keeps its settings in the registry; the C++ version
+moves them into `PerfTray.ini` the first time 1.4.0 or later starts.
 
 ## Build
 
@@ -211,10 +242,11 @@ self-test. [docs/mac-port.md](docs/mac-port.md) has notes on the port.
 
 `PerfTray.exe --selftest <folder>` takes a few readings without showing
 anything and writes them to `selftest.txt`, with enlarged previews of the
-icon. The C++ version writes BMP files and also renders the flyout to
-`flyout.bmp`; the .NET version writes PNG files. The macOS app takes the same
-option (`PerfTray.app/Contents/MacOS/PerfTray --selftest <folder>`) and writes
-PNG files, including the flyout.
+icon. The C++ version writes BMP files and also renders the flyout (full and
+compact), the settings and the About box; the .NET version writes PNG files.
+The macOS app takes the same option
+(`PerfTray.app/Contents/MacOS/PerfTray --selftest <folder>`) and writes PNG
+files of the same views.
 
 The app icon, `assets\PerfTray.ico`, is a rounded letter P drawn with PerfTray's own
 bars: the red at its right edge is the warning zone. `tools\make-icon.ps1`

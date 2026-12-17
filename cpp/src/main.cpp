@@ -1,6 +1,7 @@
 // PerfTray, C++ / Win32 version.
-// Same icon, tooltip, menu, settings dialog and saved settings as the .NET version (frozen at
-// 1.0.2), plus the click flyout with per-core CPU and the update-interval setting.
+// Same icon, tooltip, menu and settings as the .NET version (frozen at 1.0.2), plus the click
+// flyout with per-core CPU, the update-interval setting, and settings kept in PerfTray.ini
+// (the .NET version's registry settings are moved there once).
 
 #ifndef UNICODE
 #define UNICODE
@@ -12,6 +13,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <shlobj.h>
 #include <windowsx.h>
 #include <pdh.h>
@@ -23,6 +25,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <math.h>
+#include <algorithm>
 #include "resource.h"
 
 #pragma comment(lib, "pdh.lib")
@@ -31,11 +34,14 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "comctl32.lib")
 
 // ===================================================================== settings
 // Full-scale values ("a bar is full at") for the bars with no natural 100%.
 // MB/s, 1 MB = 1,000,000 bytes. A reading above it fills the bar.
-// Stored as strings under HKCU\Software\PerfTray, shared with the .NET version.
+// Saved in PerfTray.ini, [PerfTray] section: next to PerfTray.exe if a PerfTray.ini is there
+// ("Keep settings next to PerfTray.exe"), else in %APPDATA%\PerfTray. Versions up to 1.3.1
+// (and the .NET version) used HKCU\Software\PerfTray; those settings move into the file once.
 // No saved settings = first run.
 
 struct Settings
@@ -54,14 +60,75 @@ static UINT IntervalMs(const Settings& s)
     double v = s.interval < kMinInterval ? kMinInterval : (s.interval > kMaxInterval ? kMaxInterval : s.interval);
     return (UINT)lround(v * 1000);
 }
-static const wchar_t kSettingsKey[] = L"Software\\PerfTray";
+static const wchar_t kSettingsKey[] = L"Software\\PerfTray"; // old versions only
+static const wchar_t kIniSection[] = L"PerfTray";
 static Settings g_settings;
+static wchar_t g_ini[MAX_PATH * 2]; // the settings file in use
+static bool g_portable;             // ... and it is the one next to the exe
+static bool g_noSave;               // after Remove settings nothing is written any more
 
-static bool ReadNumber(HKEY k, const wchar_t* name, double* out)
+static bool ExeDirIni(wchar_t* out, size_t len)
+{
+    wchar_t exe[MAX_PATH * 2];
+    DWORD n = GetModuleFileNameW(nullptr, exe, _countof(exe));
+    if (n == 0 || n >= _countof(exe)) return false;
+    wchar_t* slash = wcsrchr(exe, L'\\');
+    if (!slash) return false;
+    slash[1] = 0;
+    _snwprintf_s(out, len, _TRUNCATE, L"%sPerfTray.ini", exe);
+    return true;
+}
+
+static bool AppDataDir(wchar_t* out, size_t len)
+{
+    wchar_t base[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, base))) return false;
+    _snwprintf_s(out, len, _TRUNCATE, L"%s\\PerfTray", base);
+    return true;
+}
+
+static bool AppDataIni(wchar_t* out, size_t len)
+{
+    wchar_t dir[MAX_PATH * 2];
+    if (!AppDataDir(dir, _countof(dir))) return false;
+    _snwprintf_s(out, len, _TRUNCATE, L"%s\\PerfTray.ini", dir);
+    return true;
+}
+
+static bool FileExists(const wchar_t* path)
+{
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// A PerfTray.ini next to the exe wins; otherwise the one in AppData (created on the first save).
+static void FindIni()
+{
+    wchar_t p[MAX_PATH * 2];
+    g_portable = ExeDirIni(p, _countof(p)) && FileExists(p);
+    if (g_portable) wcscpy_s(g_ini, p);
+    else if (!AppDataIni(g_ini, _countof(g_ini))) g_ini[0] = 0;
+}
+
+static bool IniRead(const wchar_t* name, wchar_t* buf, DWORD len)
+{
+    buf[0] = 0;
+    if (g_ini[0]) GetPrivateProfileStringW(kIniSection, name, L"", buf, len, g_ini);
+    return buf[0] != 0;
+}
+
+static bool IniWrite(const wchar_t* name, const wchar_t* value)
+{
+    if (g_noSave || !g_ini[0]) return false;
+    wchar_t dir[MAX_PATH * 2];
+    if (!g_portable && AppDataDir(dir, _countof(dir))) CreateDirectoryW(dir, nullptr);
+    return WritePrivateProfileStringW(kIniSection, name, value, g_ini) != FALSE;
+}
+
+static bool ReadNumber(const wchar_t* name, double* out)
 {
     wchar_t buf[64];
-    DWORD size = sizeof buf;
-    if (RegGetValueW(k, nullptr, name, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return false;
+    if (!IniRead(name, buf, _countof(buf))) return false;
     wchar_t* end = nullptr;
     double v = wcstod(buf, &end);
     if (end == buf || !(v > 0)) return false;
@@ -69,45 +136,95 @@ static bool ReadNumber(HKEY k, const wchar_t* name, double* out)
     return true;
 }
 
-static bool WriteNumber(HKEY k, const wchar_t* name, double v)
+static bool WriteNumber(const wchar_t* name, double v)
 {
     wchar_t buf[32];
     _snwprintf_s(buf, _TRUNCATE, L"%.10g", v);
-    return RegSetValueExW(k, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(buf),
-                          (DWORD)((wcslen(buf) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    return IniWrite(name, buf);
+}
+
+static bool ReadInt(const wchar_t* name, int* out)
+{
+    wchar_t buf[32];
+    if (!IniRead(name, buf, _countof(buf))) return false;
+    wchar_t* end = nullptr;
+    long v = wcstol(buf, &end, 10);
+    if (end == buf) return false;
+    *out = (int)v;
+    return true;
+}
+
+static bool WriteInt(const wchar_t* name, int v)
+{
+    wchar_t buf[16];
+    _snwprintf_s(buf, _TRUNCATE, L"%d", v);
+    return IniWrite(name, buf);
 }
 
 static void LoadSettings(Settings& s)
 {
-    HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return;
-    ReadNumber(k, L"NetDownMax", &s.netDown); // a missing or bad value keeps the default
-    ReadNumber(k, L"NetUpMax", &s.netUp);
-    ReadNumber(k, L"DiskMax", &s.disk);
+    ReadNumber(L"NetDownMax", &s.netDown); // a missing or bad value keeps the default
+    ReadNumber(L"NetUpMax", &s.netUp);
+    ReadNumber(L"DiskMax", &s.disk);
     double v;
-    if (ReadNumber(k, L"UpdateSeconds", &v) && v >= kMinInterval && v <= kMaxInterval) s.interval = v;
-    RegCloseKey(k);
+    if (ReadNumber(L"UpdateSeconds", &v) && v >= kMinInterval && v <= kMaxInterval) s.interval = v;
 }
 
 static bool SettingsSaved()
 {
-    HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return false;
     double v;
-    bool ok = ReadNumber(k, L"NetDownMax", &v);
-    RegCloseKey(k);
-    return ok;
+    return ReadNumber(L"NetDownMax", &v);
 }
 
 static bool SaveSettings(const Settings& s)
 {
+    return WriteNumber(L"NetDownMax", s.netDown) && WriteNumber(L"NetUpMax", s.netUp) &&
+           WriteNumber(L"DiskMax", s.disk) && WriteNumber(L"UpdateSeconds", s.interval);
+}
+
+// Settings from an older version: copied into the file (if there is none yet), then the key goes.
+static void MigrateRegistry()
+{
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
-        return false;
-    bool ok = WriteNumber(k, L"NetDownMax", s.netDown) && WriteNumber(k, L"NetUpMax", s.netUp) &&
-              WriteNumber(k, L"DiskMax", s.disk) && WriteNumber(k, L"UpdateSeconds", s.interval);
+    if (FileExists(g_ini) || RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return;
+    bool ok = true;
+    for (DWORD i = 0;; i++)
+    {
+        wchar_t name[64], value[64];
+        BYTE data[128] = {};
+        DWORD nameLen = _countof(name), type = 0, size = sizeof data - sizeof(wchar_t);
+        LSTATUS r = RegEnumValueW(k, i, name, &nameLen, nullptr, &type, data, &size);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS) continue;
+        if (type == REG_DWORD && size == sizeof(DWORD))
+        {
+            DWORD d;
+            memcpy(&d, data, sizeof d);
+            _snwprintf_s(value, _TRUNCATE, L"%d", (int)d); // positions may be negative
+        }
+        else if (type == REG_SZ)
+            wcsncpy_s(value, reinterpret_cast<const wchar_t*>(data), _TRUNCATE);
+        else
+            continue;
+        ok = IniWrite(name, value) && ok;
+    }
     RegCloseKey(k);
-    return ok;
+    if (ok) RegDeleteTreeW(HKEY_CURRENT_USER, kSettingsKey);
+}
+
+// "Keep settings next to PerfTray.exe" switched: the file is copied over, then the old one deleted.
+static bool MoveIni(bool portable)
+{
+    wchar_t to[MAX_PATH * 2], dir[MAX_PATH * 2];
+    if (!(portable ? ExeDirIni(to, _countof(to)) : AppDataIni(to, _countof(to)))) return false;
+    if (!portable && AppDataDir(dir, _countof(dir))) CreateDirectoryW(dir, nullptr);
+    if (!CopyFileW(g_ini, to, FALSE)) return false;
+    DeleteFileW(g_ini);
+    if (portable && AppDataDir(dir, _countof(dir))) RemoveDirectoryW(dir); // only if empty
+    wcscpy_s(g_ini, to);
+    g_portable = portable;
+    return true;
 }
 
 // ===================================================================== start with Windows
@@ -169,6 +286,19 @@ static void FollowAutoStart()
     DWORD size = 0;
     bool present = RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, nullptr, &size) == ERROR_SUCCESS;
     if (present && !IsAutoStart()) SetAutoStart(true);
+}
+
+// Remove settings: both possible settings files, the old registry key and the Start with
+// Windows entry. Nothing is written after this; PerfTray then quits.
+static void RemoveAllSettings()
+{
+    g_noSave = true;
+    wchar_t p[MAX_PATH * 2];
+    if (ExeDirIni(p, _countof(p))) DeleteFileW(p);
+    if (AppDataIni(p, _countof(p))) DeleteFileW(p);
+    if (AppDataDir(p, _countof(p))) RemoveDirectoryW(p); // only if empty
+    RegDeleteTreeW(HKEY_CURRENT_USER, kSettingsKey);
+    SetAutoStart(false);
 }
 
 // ===================================================================== sampling
@@ -592,6 +722,7 @@ static void FormatTooltip(const Sample& s, wchar_t* out, size_t len)
 static const wchar_t kVersion[] = WIDEN(PERFTRAY_VERSION);
 static const wchar_t kReleasesUrl[] = L"https://github.com/zhouyi311/performance-monitor/releases/latest";
 static const wchar_t kWebsiteUrl[] = L"https://ez2run.com";
+static const wchar_t kGitHubUrl[] = L"https://github.com/zhouyi311/performance-monitor";
 static const UINT WM_UPDATE_RESULT = WM_APP + 3; // to the dialog: wParam 0 up to date, 1 newer, 2 failed; lParam version
 static volatile LONG g_checking;
 static bool g_updateAvailable;
@@ -671,22 +802,22 @@ static DWORD WINAPI UpdateThread(void* param)
     return 0;
 }
 
+// The result shows on the button itself: "Download 1.5.0" (opens the release page), "Up to date",
+// or "Check failed" (a click tries again).
 static void ShowUpdateResult(HWND d, WPARAM result, LPARAM v)
 {
-    wchar_t text[128];
+    wchar_t text[64];
     if (result == 1)
     {
-        _snwprintf_s(text, _TRUNCATE, L"Version %ld.%ld.%ld is available.", (long)(v >> 20), (long)((v >> 10) & 0x3FF), (long)(v & 0x3FF));
-        SetDlgItemTextW(d, IDC_CHECK_UPDATE, L"Download");
+        _snwprintf_s(text, _TRUNCATE, L"Download %ld.%ld.%ld", (long)(v >> 20), (long)((v >> 10) & 0x3FF), (long)(v & 0x3FF));
         g_updateAvailable = true;
     }
-    else if (result == 0)
-        _snwprintf_s(text, _TRUNCATE, L"PerfTray %s is the latest version.", kVersion);
     else
-        wcscpy_s(text, L"Could not check for updates. Please try again later.");
-    SetDlgItemTextW(d, IDC_UPDATE_STATUS, text);
+        wcscpy_s(text, result == 0 ? L"Up to date" : L"Check failed");
+    SetDlgItemTextW(d, IDC_CHECK_UPDATE, text);
     EnableWindow(GetDlgItem(d, IDC_CHECK_UPDATE), TRUE);
 }
+
 
 static void OpenUrl(const wchar_t* url) { ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL); }
 
@@ -694,7 +825,7 @@ static void OpenUrl(const wchar_t* url) { ShellExecuteW(nullptr, L"open", url, n
 
 static HWND g_wnd, g_dlg;
 static HINSTANCE g_inst;
-static bool g_autoStartWhenOpened; // the registry is only touched if the box was changed
+static bool g_autoStartWhenOpened; // the Run entry is only touched if the box was changed
 
 static void SetNumber(HWND d, int id, double v)
 {
@@ -713,6 +844,51 @@ static bool GetNumber(HWND d, int id, double* out)
     if (end == buf || *end || !(v > 0) || v > 1e6) return false;
     *out = v;
     return true;
+}
+
+static const wchar_t* g_aboutShotDir; // self-test: capture the About box into this folder
+static bool g_aboutShotOk;
+static bool CaptureWindow(HWND d, const wchar_t* dir, const wchar_t* name);
+
+static HRESULT CALLBACK AboutCallback(HWND h, UINT note, WPARAM wp, LPARAM lp, LONG_PTR)
+{
+    if (note == TDN_HYPERLINK_CLICKED) OpenUrl(reinterpret_cast<const wchar_t*>(lp));
+    if (note == TDN_CREATED) // the PerfTray icon in the title bar (there is none in the box itself)
+        SendMessageW(h, WM_SETICON, ICON_SMALL,
+                     (LPARAM)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                        GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    if (g_aboutShotDir && note == TDN_CREATED)
+        SetWindowPos(h, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (g_aboutShotDir && note == TDN_TIMER && wp >= 600) // ms since it opened: painted by now
+    {
+        RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        g_aboutShotOk = CaptureWindow(h, g_aboutShotDir, L"about.bmp");
+        g_aboutShotDir = nullptr;
+        SendMessageW(h, TDM_CLICK_BUTTON, IDOK, 0);
+    }
+    return S_OK;
+}
+
+// About: the version, one sentence and the links, in a system task dialog.
+static void ShowAbout(HWND owner)
+{
+    wchar_t title[48], text[512];
+    _snwprintf_s(title, _TRUNCATE, L"PerfTray %s", kVersion);
+    _snwprintf_s(text, _TRUNCATE,
+                 L"CPU, memory, GPU, disk and network load as small bars in the system tray.\n\n"
+                 L"<a href=\"%s\">ez2run.com</a>     <a href=\"%s\">GitHub</a>",
+                 kWebsiteUrl, kGitHubUrl);
+    TASKDIALOGCONFIG c = { sizeof c };
+    c.hwndParent = owner;
+    c.hInstance = g_inst;
+    c.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW |
+                (g_aboutShotDir ? TDF_CALLBACK_TIMER : 0);
+    c.pszWindowTitle = L"About PerfTray";
+    c.pszMainInstruction = title;
+    c.pszContent = text;
+    c.dwCommonButtons = TDCBF_OK_BUTTON;
+    c.pfCallback = AboutCallback;
+    TaskDialogIndirect(&c, nullptr, nullptr, nullptr);
 }
 
 // lp: nonzero on first run, where "Start with Windows" starts ticked.
@@ -736,9 +912,10 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         SetNumber(d, IDC_DISK, g_settings.disk);
         g_autoStartWhenOpened = IsAutoStart();
         CheckDlgButton(d, IDC_AUTOSTART, (lp || g_autoStartWhenOpened) ? BST_CHECKED : BST_UNCHECKED);
-        wchar_t ver[48];
-        _snwprintf_s(ver, _TRUNCATE, L"PerfTray %s", kVersion);
-        SetDlgItemTextW(d, IDC_UPDATE_STATUS, ver);
+        CheckDlgButton(d, IDC_PORTABLE, g_portable ? BST_CHECKED : BST_UNCHECKED);
+        wchar_t title[48];
+        _snwprintf_s(title, _TRUNCATE, L"PerfTray %s", kVersion);
+        SetWindowTextW(d, title);
         g_updateAvailable = false;
         SetForegroundWindow(d);
         return TRUE;
@@ -749,9 +926,22 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
 
     case WM_COMMAND:
-        if (LOWORD(wp) == IDC_WEBSITE)
+        if (LOWORD(wp) == IDC_ABOUT)
         {
-            OpenUrl(kWebsiteUrl);
+            ShowAbout(d);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDC_REMOVE)
+        {
+            if (MessageBoxW(d,
+                            L"Remove PerfTray's settings and its Start with Windows entry, then quit?\n\n"
+                            L"PerfTray starts with the default settings next time. To remove it completely, "
+                            L"delete PerfTray.exe afterwards.",
+                            L"PerfTray", MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK)
+                return TRUE;
+            RemoveAllSettings();
+            EndDialog(d, IDCANCEL); // not through IDCANCEL below, which would save again
+            if (g_wnd) PostMessageW(g_wnd, WM_CLOSE, 0, 0);
             return TRUE;
         }
         if (LOWORD(wp) == IDC_CHECK_UPDATE)
@@ -763,7 +953,7 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
                 if (t)
                 {
                     CloseHandle(t);
-                    SetDlgItemTextW(d, IDC_UPDATE_STATUS, L"Checking for updates...");
+                    SetDlgItemTextW(d, IDC_CHECK_UPDATE, L"Checking...");
                     EnableWindow(GetDlgItem(d, IDC_CHECK_UPDATE), FALSE);
                 }
                 else InterlockedExchange(&g_checking, 0);
@@ -789,6 +979,13 @@ static INT_PTR CALLBACK SettingsProc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             if (!SaveSettings(s))
                 MessageBoxW(d, L"Could not save the settings.", L"PerfTray", MB_OK | MB_ICONWARNING);
             if (g_wnd) SetTimer(g_wnd, 1, IntervalMs(s), nullptr); // same timer ID: replaces the old interval
+
+            bool portable = IsDlgButtonChecked(d, IDC_PORTABLE) == BST_CHECKED;
+            if (portable != g_portable && !MoveIni(portable))
+                MessageBoxW(d, portable ? L"Could not write PerfTray.ini next to PerfTray.exe (is the folder read-only?). "
+                                          L"The settings stay in AppData."
+                                        : L"Could not move the settings to AppData.",
+                            L"PerfTray", MB_OK | MB_ICONWARNING);
 
             bool autoStart = IsDlgButtonChecked(d, IDC_AUTOSTART) == BST_CHECKED;
             if (autoStart != g_autoStartWhenOpened && !SetAutoStart(autoStart))
@@ -816,13 +1013,17 @@ static void ShowSettings(bool firstRun = false)
 // ===================================================================== flyout
 // Single click on the tray icon: a small dark panel next to the icon, like the Windows
 // volume or network flyouts. It closes when it loses focus, on Esc, or when the icon is
-// clicked again. Its title bar holds two toggles, grey when off and white bold when on:
-//   Pin     keeps it open: it no longer closes on losing focus and can be dragged by the
-//           title bar. Esc or a click on the tray icon still closes it.
-//   On top  keeps a pinned flyout above other windows.
-// Both toggles, the position, and whether a pinned flyout is open are remembered; a
+// clicked again. Its title bar holds three toggles, grey when off and white bold when on:
+//   Compact  bars only: no text, no frames, half the width. There is no title bar; the
+//            toggles appear as icons over the top-right corner while the mouse is over
+//            the flyout, and go 1 s after it leaves.
+//   On top   keeps a pinned flyout above other windows.
+//   Pin      keeps it open: it no longer closes on losing focus and can be dragged from
+//            anywhere. Esc or a click on the tray icon still closes it.
+// The toggles, the position, and whether a pinned flyout is open are remembered; a
 // flyout that was pinned and open when PerfTray exited opens again at start.
-// Body: plain bars, label left and value right, no warning zone.
+// Body: plain bars, label left and value right, no warning zone. Threads are yellow-green,
+// a shade apart from the CPU total.
 //
 //   CPU (total)                  1 bar
 //   threads                      4 per row
@@ -835,14 +1036,18 @@ static HFONT g_font, g_fontBold;
 static Sample g_last;               // latest reading, drawn by the flyout
 static ULONGLONG g_flyoutHiddenAt;  // to tell "click that closed it" from "click to open"
 
-static bool g_pinned, g_onTop;
+static bool g_pinned, g_onTop, g_compact;
 static bool g_flyoutWasOpen;        // read at start: pinned and open when PerfTray last exited
 static bool g_hasFlyoutPos;
 static POINT g_flyoutPos;           // top-left of a pinned flyout, screen coordinates
-static RECT g_rcPin, g_rcOnTop;     // title-bar toggles, client coordinates (set by the layout)
+static RECT g_rcCompact, g_rcOnTop, g_rcPin; // toggles, client coordinates (set by the layout)
 static int g_titleH;
-enum { kHoverNone, kHoverOnTop, kHoverPin };
+enum { kHoverNone, kHoverCompact, kHoverOnTop, kHoverPin };
 static int g_hover;
+static bool g_overlay;              // compact: the toggles are showing
+static const UINT_PTR kOverlayTimer = 2;
+static const UINT kOverlayHideMs = 1000;
+static const uint32_t kThreadColor = 0xA8D84C; // yellow-green: CPU's family, apart from the total
 
 // Dark panel colours.
 static const COLORREF kPanelBg = RGB(0x20, 0x20, 0x20);
@@ -881,6 +1086,19 @@ static const char* const kIconPinned[kIconSize] = { // filled head
     ".....#.....",
     ".....#.....",
     ".....#.....",
+    "...........",
+};
+static const char* const kIconCompact[kIconSize] = { // bars only
+    "...........",
+    "#########..",
+    "...........",
+    "#####......",
+    "...........",
+    "###########",
+    "...........",
+    "######.....",
+    "...........",
+    "########...",
     "...........",
 };
 static const char* const kIconOnTop[kIconSize] = { // arrow up to a bar
@@ -923,8 +1141,8 @@ static void DrawPixelIcon(HDC hdc, const char* const rows[], int x, int y, int s
     DeleteObject(b);
 }
 
-// Inside of a bar (no frame): dark track, coloured fill, label left, value right.
-static void DrawBar(HDC hdc, RECT r, double frac, uint32_t rgb, const wchar_t* label, const wchar_t* value, int textPad)
+// Dark track with the coloured fill.
+static void DrawLevel(HDC hdc, const RECT& r, double frac, uint32_t rgb)
 {
     FillSolid(hdc, r, kCellTrack);
     if (!(frac > 0)) frac = 0;
@@ -936,6 +1154,12 @@ static void DrawBar(HDC hdc, RECT r, double frac, uint32_t rgb, const wchar_t* l
         f.right = r.left + w;
         FillSolid(hdc, f, FillColor(rgb));
     }
+}
+
+// Inside of a bar (no frame): the level, label left, value right.
+static void DrawBar(HDC hdc, RECT r, double frac, uint32_t rgb, const wchar_t* label, const wchar_t* value, int textPad)
+{
+    DrawLevel(hdc, r, frac, rgb);
     RECT t = r;
     t.left += textPad;
     t.right -= textPad;
@@ -954,56 +1178,136 @@ static void DrawCell(HDC hdc, RECT r, double frac, uint32_t rgb, const wchar_t* 
     DrawBar(hdc, r, frac, rgb, label, value, textPad);
 }
 
-// Title bar: "PerfTray" on the left, [On top] | [Pin] on the right, then a 1 px line.
-// Also sets g_titleH, g_rcOnTop and g_rcPin for hit-testing.
+static int IconScale(int dpi) { return (dpi + 48) / 96 > 0 ? (dpi + 48) / 96 : 1; } // nearest whole 100%
+
+// Title bar: "PerfTray" on the left, [Compact] | [On top] | [Pin] on the right, then a 1 px
+// line. Also sets g_titleH and the toggle rectangles for hit-testing.
 static void TitleBar(HDC hdc, bool draw, int dpi, int W, int pad, int gap, int rowH)
 {
-    const int scale = (dpi + 48) / 96 > 0 ? (dpi + 48) / 96 : 1; // nearest whole multiple of 100%
+    const int scale = IconScale(dpi);
     const int iconPx = kIconSize * scale, iconGap = MulDiv(4, dpi, 96), btnPad = MulDiv(5, dpi, 96);
     const int sepPad = MulDiv(2, dpi, 96);
     g_titleH = rowH + 2 * gap;
 
-    // Measured in bold, so a toggle keeps its size when it switches on.
-    SIZE pinSz, topSz, sepSz;
-    HGDIOBJ prev = SelectObject(hdc, g_fontBold);
-    GetTextExtentPoint32W(hdc, L"Pin", 3, &pinSz);
-    GetTextExtentPoint32W(hdc, L"On top", 6, &topSz);
-    SelectObject(hdc, prev);
+    struct Toggle { RECT* rc; const wchar_t* text; const char* const* icon; bool on; int id; };
+    const Toggle toggles[] = { // right to left
+        { &g_rcPin, L"Pin", g_pinned ? kIconPinned : kIconPin, g_pinned, kHoverPin },
+        { &g_rcOnTop, L"On top", kIconOnTop, g_onTop, kHoverOnTop },
+        { &g_rcCompact, L"Compact", kIconCompact, g_compact, kHoverCompact },
+    };
+    const int n = _countof(toggles);
+    SIZE sepSz;
     GetTextExtentPoint32W(hdc, L"|", 1, &sepSz);
-
     const int top = gap, bottom = g_titleH - gap;
     int right = W - pad + btnPad; // the text lines up with the bars; the hover box may overhang
-    g_rcPin = { right - (2 * btnPad + iconPx + iconGap + pinSz.cx), top, right, bottom };
-    const int sepRight = g_rcPin.left - sepPad, sepLeft = sepRight - sepSz.cx;
-    right = sepLeft - sepPad;
-    g_rcOnTop = { right - (2 * btnPad + iconPx + iconGap + topSz.cx), top, right, bottom };
+    int sepLeft[n] = {};
+    for (int i = 0; i < n; i++)
+    {
+        SIZE sz; // measured in bold, so a toggle keeps its size when it switches on
+        HGDIOBJ prev = SelectObject(hdc, g_fontBold);
+        GetTextExtentPoint32W(hdc, toggles[i].text, (int)wcslen(toggles[i].text), &sz);
+        SelectObject(hdc, prev);
+        *toggles[i].rc = { right - (2 * btnPad + iconPx + iconGap + sz.cx), top, right, bottom };
+        sepLeft[i] = toggles[i].rc->left - sepPad - sepSz.cx;
+        right = sepLeft[i] - sepPad;
+    }
     if (!draw) return;
 
     SetBkMode(hdc, TRANSPARENT);
     const UINT fmt = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-    RECT t = { pad, 0, g_rcOnTop.left, g_titleH };
+    RECT t = { pad, 0, toggles[n - 1].rc->left, g_titleH };
     SetTextColor(hdc, kTitleText);
     DrawTextW(hdc, L"PerfTray", -1, &t, DT_LEFT | fmt);
-    RECT sr = { sepLeft, 0, sepRight, g_titleH };
-    SetTextColor(hdc, kSeparator);
-    DrawTextW(hdc, L"|", -1, &sr, DT_CENTER | fmt);
-
-    auto toggle = [&](const RECT& r, bool on, bool hover, const char* const* icon, const wchar_t* text) {
-        if (hover) FillSolid(hdc, r, kToggleHover);
-        COLORREF c = on ? kToggleOn : kToggleOff;
+    for (int i = 0; i < n; i++)
+    {
+        const Toggle& tg = toggles[i];
+        const RECT& r = *tg.rc;
+        if (i < n - 1) // separator to the left of all but the leftmost toggle
+        {
+            RECT sr = { sepLeft[i], 0, sepLeft[i] + sepSz.cx, g_titleH };
+            SetTextColor(hdc, kSeparator);
+            DrawTextW(hdc, L"|", -1, &sr, DT_CENTER | fmt);
+        }
+        if (g_hover == tg.id) FillSolid(hdc, r, kToggleHover);
+        COLORREF c = tg.on ? kToggleOn : kToggleOff;
         int ix = r.left + btnPad, iy = (r.top + r.bottom - iconPx) / 2;
-        DrawPixelIcon(hdc, icon, ix, iy, scale, c);
+        DrawPixelIcon(hdc, tg.icon, ix, iy, scale, c);
         RECT tr = { ix + iconPx + iconGap, r.top, r.right, r.bottom };
-        HGDIOBJ p = SelectObject(hdc, on ? g_fontBold : g_font);
+        HGDIOBJ p = SelectObject(hdc, tg.on ? g_fontBold : g_font);
         SetTextColor(hdc, c);
-        DrawTextW(hdc, text, -1, &tr, DT_LEFT | fmt);
+        DrawTextW(hdc, tg.text, -1, &tr, DT_LEFT | fmt);
         SelectObject(hdc, p);
-    };
-    toggle(g_rcOnTop, g_onTop, g_hover == kHoverOnTop, kIconOnTop, L"On top");
-    toggle(g_rcPin, g_pinned, g_hover == kHoverPin, g_pinned ? kIconPinned : kIconPin, L"Pin");
+    }
 
     RECT line = { 0, g_titleH - 1, W, g_titleH };
     FillSolid(hdc, line, kCellFrame);
+}
+
+// Compact: the three toggles as icons in a box over the top-right corner, while g_overlay.
+static void Overlay(HDC hdc, bool draw, int dpi, int W)
+{
+    const int scale = IconScale(dpi), iconPx = kIconSize * scale, btnPad = MulDiv(4, dpi, 96);
+    const int bw = iconPx + 2 * btnPad;
+    g_rcPin = { W - bw, 0, W, bw };
+    g_rcOnTop = { W - 2 * bw, 0, W - bw, bw };
+    g_rcCompact = { W - 3 * bw, 0, W - 2 * bw, bw };
+    if (!draw || !g_overlay) return;
+
+    RECT edge = { g_rcCompact.left - 1, 0, W, bw + 1 }; // 1 px line on the left and bottom
+    FillSolid(hdc, edge, kCellFrame);
+    RECT box = { g_rcCompact.left, 0, W, bw };
+    FillSolid(hdc, box, kPanelBg);
+    auto icon = [&](const RECT& r, int id, bool on, const char* const* rows) {
+        if (g_hover == id) FillSolid(hdc, r, kToggleHover);
+        DrawPixelIcon(hdc, rows, r.left + btnPad, r.top + btnPad, scale, on ? kToggleOn : kToggleOff);
+    };
+    icon(g_rcCompact, kHoverCompact, g_compact, kIconCompact);
+    icon(g_rcOnTop, kHoverOnTop, g_onTop, kIconOnTop);
+    icon(g_rcPin, kHoverPin, g_pinned, g_pinned ? kIconPinned : kIconPin);
+}
+
+// Compact body: the same rows as bars only, 4 px tall and 1 px apart, 3 px between groups,
+// no frames, half the width.
+static int CompactLayout(HDC hdc, bool draw, int dpi, int* width)
+{
+    const int barH = MulDiv(4, dpi, 96), gap = std::max(1, MulDiv(1, dpi, 96)), groupGap = MulDiv(3, dpi, 96);
+    const int pad = groupGap, W = MulDiv(160, dpi, 96), inner = W - 2 * pad;
+    *width = W;
+    g_titleH = 0;
+
+    double f[kBars];
+    Fractions(g_last, g_settings, f);
+    int y = pad;
+    auto row = [&](int cols, int col, double frac, uint32_t rgb) {
+        if (!draw) return;
+        int cw = (inner - (cols - 1) * gap) / cols;
+        RECT r = { pad + col * (cw + gap), y, pad + col * (cw + gap) + cw, y + barH };
+        if (col == cols - 1) r.right = pad + inner;
+        DrawLevel(hdc, r, frac, rgb);
+    };
+
+    row(1, 0, f[0], kBarColors[0]); // CPU
+    y += barH + gap;
+    for (int i = 0; i < g_coreCount; i++)
+    {
+        row(4, i % 4, g_cores[i] / 100, kThreadColor);
+        if (i % 4 == 3 || i == g_coreCount - 1) y += barH + gap;
+    }
+    y += groupGap - gap;
+    for (int i = 1; i <= 3; i++) // RAM, GPU, VRAM
+    {
+        row(1, 0, f[i], kBarColors[i]);
+        y += barH + (i < 3 ? gap : groupGap);
+    }
+    row(2, 0, f[4], kBarColors[4]); // Disk R | W
+    row(2, 1, f[5], kBarColors[5]);
+    y += barH + gap;
+    row(2, 0, f[6], kBarColors[6]); // Net up | down
+    row(2, 1, f[7], kBarColors[7]);
+    y += barH + pad;
+
+    Overlay(hdc, draw, dpi, W); // last: it covers the bars
+    return y;
 }
 
 // Lays out (and, with draw, paints) the flyout into hdc, which has g_font selected.
@@ -1011,6 +1315,7 @@ static void TitleBar(HDC hdc, bool draw, int dpi, int W, int pad, int gap, int r
 static int FlyoutLayout(HDC hdc, bool draw, int* width)
 {
     int dpi = GetDeviceCaps(hdc, LOGPIXELSY);
+    if (g_compact) return CompactLayout(hdc, draw, dpi, width);
     TEXTMETRICW tm;
     GetTextMetricsW(hdc, &tm);
     const int pad = MulDiv(8, dpi, 96), gap = MulDiv(4, dpi, 96), groupGap = MulDiv(10, dpi, 96);
@@ -1048,7 +1353,7 @@ static int FlyoutLayout(HDC hdc, bool draw, int* width)
     for (int i = 0; i < g_coreCount; i++)
     {
         ThreadName(i, label, _countof(label));
-        row(4, i % 4, g_cores[i] / 100, kBarColors[0]);
+        row(4, i % 4, g_cores[i] / 100, kThreadColor);
         if (i % 4 == 3 || i == g_coreCount - 1) y += rowH + gap;
     }
     y += groupGap - gap;
@@ -1089,41 +1394,28 @@ static int FlyoutLayout(HDC hdc, bool draw, int* width)
     return y;
 }
 
-// ---- remembered state (HKCU\Software\PerfTray, REG_DWORD) ----
-
-static bool ReadDword(const wchar_t* name, DWORD* v)
-{
-    DWORD size = sizeof *v;
-    return RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, name, RRF_RT_REG_DWORD, nullptr, v, &size) == ERROR_SUCCESS;
-}
-
-static void WriteDword(const wchar_t* name, DWORD v)
-{
-    HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
-        return;
-    RegSetValueExW(k, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof v);
-    RegCloseKey(k);
-}
+// ---- remembered state (PerfTray.ini) ----
 
 static void LoadFlyoutState()
 {
-    DWORD v, x, y;
-    if (ReadDword(L"FlyoutPinned", &v)) g_pinned = v != 0;
-    if (ReadDword(L"FlyoutOnTop", &v)) g_onTop = v != 0;
-    if (ReadDword(L"FlyoutOpen", &v)) g_flyoutWasOpen = v != 0;
-    if (ReadDword(L"FlyoutX", &x) && ReadDword(L"FlyoutY", &y))
+    int v, x, y;
+    if (ReadInt(L"FlyoutPinned", &v)) g_pinned = v != 0;
+    if (ReadInt(L"FlyoutOnTop", &v)) g_onTop = v != 0;
+    if (ReadInt(L"FlyoutCompact", &v)) g_compact = v != 0;
+    if (ReadInt(L"FlyoutOpen", &v)) g_flyoutWasOpen = v != 0;
+    if (ReadInt(L"FlyoutX", &x) && ReadInt(L"FlyoutY", &y))
     {
-        g_flyoutPos = { (LONG)(int)x, (LONG)(int)y }; // may be negative on multi-monitor setups
+        g_flyoutPos = { x, y }; // may be negative on multi-monitor setups
         g_hasFlyoutPos = true;
     }
 }
 
 static void SaveFlyoutState()
 {
-    WriteDword(L"FlyoutPinned", g_pinned);
-    WriteDword(L"FlyoutOnTop", g_onTop);
-    WriteDword(L"FlyoutOpen", g_pinned && IsWindowVisible(g_flyout));
+    WriteInt(L"FlyoutPinned", g_pinned);
+    WriteInt(L"FlyoutOnTop", g_onTop);
+    WriteInt(L"FlyoutCompact", g_compact);
+    WriteInt(L"FlyoutOpen", g_pinned && IsWindowVisible(g_flyout));
 }
 
 static void SaveFlyoutPos()
@@ -1132,8 +1424,8 @@ static void SaveFlyoutPos()
     GetWindowRect(g_flyout, &r);
     g_flyoutPos = { r.left, r.top };
     g_hasFlyoutPos = true;
-    WriteDword(L"FlyoutX", (DWORD)r.left);
-    WriteDword(L"FlyoutY", (DWORD)r.top);
+    WriteInt(L"FlyoutX", r.left);
+    WriteInt(L"FlyoutY", r.top);
 }
 
 // ---- showing, hiding, toggles ----
@@ -1147,25 +1439,33 @@ static void HideFlyout()
     ShowWindow(g_flyout, SW_HIDE);
     g_flyoutHiddenAt = GetTickCount64();
     g_hover = kHoverNone;
+    g_overlay = false;
+    KillTimer(g_flyout, kOverlayTimer);
     SaveFlyoutState();
+}
+
+static const DWORD kFlyoutStyle = WS_POPUP | WS_BORDER, kFlyoutExStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+
+// Window size for the current layout; *margin gets the gap kept from the screen edges.
+static void FlyoutSize(int* w, int* h, int* margin)
+{
+    HDC sdc = GetDC(nullptr);
+    HGDIOBJ oldFont = SelectObject(sdc, g_font);
+    int cw = 0, ch = FlyoutLayout(sdc, false, &cw);
+    *margin = MulDiv(8, GetDeviceCaps(sdc, LOGPIXELSY), 96);
+    SelectObject(sdc, oldFont);
+    ReleaseDC(nullptr, sdc);
+    RECT wr = { 0, 0, cw, ch };
+    AdjustWindowRectEx(&wr, kFlyoutStyle, FALSE, kFlyoutExStyle);
+    *w = wr.right - wr.left;
+    *h = wr.bottom - wr.top;
 }
 
 static void ShowFlyout()
 {
     ReadCores();
-
-    // Size from the layout.
-    HDC sdc = GetDC(nullptr);
-    HGDIOBJ oldFont = SelectObject(sdc, g_font);
-    int cw = 0, ch = FlyoutLayout(sdc, false, &cw);
-    int margin = MulDiv(8, GetDeviceCaps(sdc, LOGPIXELSY), 96);
-    SelectObject(sdc, oldFont);
-    ReleaseDC(nullptr, sdc);
-
-    const DWORD style = WS_POPUP | WS_BORDER, exStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-    RECT wr = { 0, 0, cw, ch };
-    AdjustWindowRectEx(&wr, style, FALSE, exStyle);
-    int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    int w, h, margin;
+    FlyoutSize(&w, &h, &margin);
     int x, y;
     MONITORINFO mi = { sizeof mi };
 
@@ -1242,10 +1542,34 @@ static void ToggleOnTop()
     InvalidateRect(g_flyout, nullptr, FALSE);
 }
 
+// Switching size keeps the top-left corner where it is, unless the panel would then stick
+// out of the screen.
+static void ToggleCompact()
+{
+    g_compact = !g_compact;
+    g_overlay = g_compact; // the mouse is over the flyout
+    g_hover = kHoverNone;
+    RECT r;
+    GetWindowRect(g_flyout, &r);
+    int w, h, margin;
+    FlyoutSize(&w, &h, &margin);
+    MONITORINFO mi = { sizeof mi };
+    GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT& wa = mi.rcWork;
+    int x = std::max((int)wa.left, std::min((int)r.left, (int)wa.right - w));
+    int y = std::max((int)wa.top, std::min((int)r.top, (int)wa.bottom - h));
+    SetWindowPos(g_flyout, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (g_pinned) SaveFlyoutPos();
+    SaveFlyoutState();
+    InvalidateRect(g_flyout, nullptr, FALSE);
+}
+
 static int HoverAt(POINT pt)
 {
+    if (g_compact && !g_overlay) return kHoverNone;
     if (PtInRect(&g_rcPin, pt)) return kHoverPin;
     if (PtInRect(&g_rcOnTop, pt)) return kHoverOnTop;
+    if (PtInRect(&g_rcCompact, pt)) return kHoverCompact;
     return kHoverNone;
 }
 
@@ -1259,20 +1583,8 @@ static LRESULT CALLBACK FlyoutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) HideFlyout();
         return 0;
-    case WM_NCHITTEST:
-    {
-        // Pinned: the title bar (outside the toggles) drags the window.
-        LRESULT hit = DefWindowProcW(h, msg, wp, lp);
-        if (hit == HTCLIENT && g_pinned)
-        {
-            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            ScreenToClient(h, &pt);
-            if (pt.y < g_titleH && HoverAt(pt) == kHoverNone) return HTCAPTION;
-        }
-        return hit;
-    }
     case WM_NCLBUTTONDBLCLK:
-        return 0; // no maximize from double-clicking the title bar
+        return 0; // no maximize from a double click while dragging
     case WM_EXITSIZEMOVE:
         SaveFlyoutPos();
         return 0;
@@ -1282,17 +1594,27 @@ static LRESULT CALLBACK FlyoutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int hit = HoverAt(pt);
         if (hit == kHoverPin) TogglePin();
         else if (hit == kHoverOnTop) ToggleOnTop();
+        else if (hit == kHoverCompact) ToggleCompact();
+        else if (g_pinned) // pinned: drag it from anywhere but the toggles
+        {
+            ReleaseCapture();
+            SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        }
         return 0;
     }
     case WM_MOUSEMOVE:
     {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        KillTimer(h, kOverlayTimer);
+        bool redraw = false;
+        if (g_compact && !g_overlay) g_overlay = redraw = true;
         int hv = HoverAt(pt);
         if (hv != g_hover)
         {
             g_hover = hv;
-            InvalidateRect(h, nullptr, FALSE);
+            redraw = true;
         }
+        if (redraw) InvalidateRect(h, nullptr, FALSE);
         TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, h, 0 };
         TrackMouseEvent(&tme);
         return 0;
@@ -1301,6 +1623,15 @@ static LRESULT CALLBACK FlyoutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (g_hover != kHoverNone)
         {
             g_hover = kHoverNone;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        if (g_overlay) SetTimer(h, kOverlayTimer, kOverlayHideMs, nullptr);
+        return 0;
+    case WM_TIMER:
+        if (wp == kOverlayTimer)
+        {
+            KillTimer(h, kOverlayTimer);
+            g_overlay = false;
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
@@ -1555,25 +1886,12 @@ static bool WriteFlyout(const wchar_t* dir, const wchar_t* name)
 #define PW_RENDERFULLCONTENT 0x00000002
 #endif
 
-// The settings dialog, opened off-screen and captured.
-static bool WriteDialog(const wchar_t* dir, const wchar_t* name)
+// A window (moved off-screen beforehand) as a BMP.
+static bool CaptureWindow(HWND d, const wchar_t* dir, const wchar_t* name)
 {
-    HWND d = CreateDialogParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc, 0);
-    if (!d) return false;
     RECT r;
     GetWindowRect(d, &r);
     int w = r.right - r.left, h = r.bottom - r.top;
-    SetWindowPos(d, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    for (int i = 0; i < 10; i++) // let the controls paint
-    {
-        MSG m;
-        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
-        {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-        Sleep(30);
-    }
 
     HDC sdc = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(sdc);
@@ -1592,6 +1910,22 @@ static bool WriteDialog(const wchar_t* dir, const wchar_t* name)
     {
         HGDIOBJ old = SelectObject(mem, bmp);
         PrintWindow(d, mem, PW_RENDERFULLCONTENT);
+        // Link controls (the About box's text) are left out of that: drawn again on top.
+        struct Ctx { HDC dc; RECT win; } ctx = { mem, r };
+        EnumChildWindows(d, [](HWND c, LPARAM p) -> BOOL {
+            wchar_t cls[16];
+            const Ctx* x = reinterpret_cast<const Ctx*>(p);
+            if (IsWindowVisible(c) && GetClassNameW(c, cls, _countof(cls)) && !wcscmp(cls, L"SysLink"))
+            {
+                RECT cr;
+                GetWindowRect(c, &cr);
+                POINT old;
+                SetViewportOrgEx(x->dc, cr.left - x->win.left, cr.top - x->win.top, &old);
+                PrintWindow(c, x->dc, 0);
+                SetViewportOrgEx(x->dc, old.x, old.y, nullptr);
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
         GdiFlush();
         for (int i = 0; i < w * h; i++) bits[i] |= 0xFF000000u;
         ok = WriteBmp(dir, name, bits, w, h);
@@ -1599,6 +1933,31 @@ static bool WriteDialog(const wchar_t* dir, const wchar_t* name)
         DeleteObject(bmp);
     }
     DeleteDC(mem);
+    return ok;
+}
+
+static void PumpMessages()
+{
+    for (int i = 0; i < 10; i++) // let the controls paint
+    {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(30);
+    }
+}
+
+// The settings dialog, opened off-screen and captured.
+static bool WriteDialog(const wchar_t* dir, const wchar_t* name)
+{
+    HWND d = CreateDialogParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc, 0);
+    if (!d) return false;
+    SetWindowPos(d, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    PumpMessages();
+    bool ok = CaptureWindow(d, dir, name);
     DestroyWindow(d);
     g_dlg = nullptr;
     return ok;
@@ -1674,7 +2033,16 @@ static int SelfTest(const wchar_t* dir)
     WriteFlyout(dir, L"flyout.bmp");
     g_pinned = g_onTop = true; // the title bar with both toggles on
     WriteFlyout(dir, L"flyout-pinned.bmp");
+    g_compact = true;
+    WriteFlyout(dir, L"flyout-compact.bmp");
+    g_overlay = true; // the mouse over it
+    g_hover = kHoverOnTop;
+    WriteFlyout(dir, L"flyout-compact-hover.bmp");
+    g_compact = g_overlay = false;
+    g_hover = kHoverNone;
     WriteDialog(dir, L"settings.bmp");
+    g_aboutShotDir = dir;
+    ShowAbout(nullptr);
     FakeHybrid();
     WriteFlyout(dir, L"flyout-hybrid.bmp");
     DeleteFonts();
@@ -1723,6 +2091,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         return 0;
     }
 
+    FindIni();
+    MigrateRegistry();
     LoadSettings(g_settings);
     FollowAutoStart();
     ReadTopology();
@@ -1755,8 +2125,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     fc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     fc.lpszClassName = L"PerfTrayFlyout";
     RegisterClassExW(&fc);
-    g_flyout = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, fc.lpszClassName, L"PerfTray",
-                               WS_POPUP | WS_BORDER, 0, 0, 0, 0, g_wnd, nullptr, inst, nullptr);
+    g_flyout = CreateWindowExW(kFlyoutExStyle, fc.lpszClassName, L"PerfTray",
+                               kFlyoutStyle, 0, 0, 0, 0, g_wnd, nullptr, inst, nullptr);
 
     const double idle[kBars] = {};
     g_icon = MakeIcon(idle);

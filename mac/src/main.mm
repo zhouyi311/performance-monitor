@@ -25,6 +25,8 @@
 static void HideFlyout();
 static void TogglePin();
 static void ToggleOnTop();
+static void ToggleCompact();
+static void MouseOver(bool inside);
 static int HoverAt(NSPoint p);
 static void SetHover(int h);
 static void PaintFlyout(NSSize size, CGFloat scale);
@@ -35,7 +37,7 @@ static bool TrySaveSettings();
 // ===================================================================== settings
 // Full-scale values ("a bar is full at") for the bars with no natural 100%.
 // MB/s, 1 MB = 1,000,000 bytes. A reading above it fills the bar.
-// Stored in the app's user defaults under the same names as the Windows registry values
+// Stored in the app's user defaults under the same names as in the Windows PerfTray.ini
 // (defaults read <bundle id>). No saved settings = first run.
 
 struct Settings
@@ -51,6 +53,7 @@ static const double kBytesPerMB = 1000000.0;
 static Settings g_settings;
 
 static NSUserDefaults* Defaults() { return [NSUserDefaults standardUserDefaults]; }
+static bool g_noSave; // after Remove Settings nothing is written any more
 
 static NSTimeInterval IntervalSec(const Settings& s)
 {
@@ -84,6 +87,7 @@ static bool SettingsSaved()
 
 static void SaveSettings(const Settings& s)
 {
+    if (g_noSave) return;
     NSUserDefaults* d = Defaults();
     [d setDouble:s.netDown forKey:@"NetDownMax"];
     [d setDouble:s.netUp forKey:@"NetUpMax"];
@@ -174,10 +178,13 @@ static void ReadCpu()
     vm_deallocate(mach_task_self(), (vm_address_t)info, infoCount * sizeof(integer_t));
 }
 
-// CPU topology, read once: physical cores, threads, P and E cores (Apple silicon).
+// CPU topology, read once: physical cores, threads, and on Apple silicon the kinds of cores as
+// macOS names them (hw.perflevelN.name: "Super", "Performance", "Efficiency"), e.g. "8P+4E" or
+// "6S+12P". Which logical CPU is which kind is not shown: macOS has no documented way to tell,
+// and the device tree differs from chip to chip, so threads are named C0, C1 ... everywhere.
 // Logical processors are numbered so that the threads of one core are next to each other.
-static int g_physCores, g_threads, g_pCores, g_eCores, g_threadsPerCore = 1;
-static bool g_hybrid;
+static int g_physCores, g_threads, g_threadsPerCore = 1;
+static NSString* g_coreKinds; // "8P+4E", nil if not hybrid or a level has no known name
 
 static int SysctlInt(const char* name)
 {
@@ -186,91 +193,43 @@ static int SysctlInt(const char* name)
     return sysctlbyname(name, &v, &len, nullptr, 0) == 0 ? v : 0;
 }
 
+static NSString* SysctlString(const char* name)
+{
+    char buf[64] = {};
+    size_t len = sizeof buf - 1;
+    return sysctlbyname(name, buf, &len, nullptr, 0) == 0 ? @(buf) : nil;
+}
+
 static void ReadTopology()
 {
     g_physCores = SysctlInt("hw.physicalcpu");
     g_threads = SysctlInt("hw.logicalcpu");
     if (g_physCores > 0 && g_threads > g_physCores && g_threads % g_physCores == 0)
         g_threadsPerCore = g_threads / g_physCores;
-    if (SysctlInt("hw.nperflevels") >= 2) // perflevel0 = fastest
+    int levels = SysctlInt("hw.nperflevels"); // perflevel0 = fastest
+    if (levels < 2) return;
+    NSMutableArray<NSString*>* parts = [NSMutableArray array];
+    for (int i = 0; i < levels; i++)
     {
-        g_pCores = SysctlInt("hw.perflevel0.physicalcpu");
-        g_eCores = SysctlInt("hw.perflevel1.physicalcpu");
-        g_hybrid = g_pCores > 0 && g_eCores > 0;
+        char key[48];
+        snprintf(key, sizeof key, "hw.perflevel%d.name", i);
+        NSString* name = SysctlString(key);
+        snprintf(key, sizeof key, "hw.perflevel%d.physicalcpu", i);
+        int n = SysctlInt(key);
+        NSString* letter = [name isEqualToString:@"Super"]         ? @"S"
+                           : [name isEqualToString:@"Performance"] ? @"P"
+                           : [name isEqualToString:@"Efficiency"]  ? @"E"
+                                                                   : nil;
+        if (!letter || n <= 0) return; // unknown: no guessing, the row shows "12C" instead
+        [parts addObject:[NSString stringWithFormat:@"%d%@", n, letter]];
     }
-}
-
-// Apple silicon: which logical CPUs are P- and E-cores, from the device tree
-// (IODeviceTree:/cpus/cpuN, "cluster-type" = "P" or "E"). Empty if unknown or not hybrid.
-static std::vector<char> g_cpuKind;
-
-static void ReadCoreKinds()
-{
-    if (!g_hybrid || g_threads <= 0) return;
-    std::vector<char> kind((size_t)g_threads, 0);
-    io_registry_entry_t cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus");
-    if (!cpus) return;
-    io_iterator_t it = 0;
-    if (IORegistryEntryGetChildIterator(cpus, kIODeviceTreePlane, &it) == KERN_SUCCESS)
-    {
-        for (io_registry_entry_t e; (e = IOIteratorNext(it));)
-        {
-            NSData* type = CFBridgingRelease(IORegistryEntryCreateCFProperty(e, CFSTR("cluster-type"), kCFAllocatorDefault, 0));
-            NSData* idData = CFBridgingRelease(IORegistryEntryCreateCFProperty(e, CFSTR("logical-cpu-id"), kCFAllocatorDefault, 0));
-            int id = -1;
-            if ([idData isKindOfClass:[NSData class]] && idData.length >= 4)
-            {
-                uint32_t v;
-                memcpy(&v, idData.bytes, 4);
-                id = (int)v;
-            }
-            else
-            {
-                io_name_t name;
-                if (IORegistryEntryGetName(e, name) == KERN_SUCCESS) sscanf(name, "cpu%d", &id);
-            }
-            char k = ([type isKindOfClass:[NSData class]] && type.length) ? ((const char*)type.bytes)[0] : 0;
-            if (id >= 0 && id < g_threads && (k == 'P' || k == 'E')) kind[(size_t)id] = k;
-            IOObjectRelease(e);
-        }
-        IOObjectRelease(it);
-    }
-    IOObjectRelease(cpus);
-
-    int e = 0;
-    for (char k : kind)
-    {
-        if (!k) return; // incomplete: keep the plain C names
-        if (k == 'E') e++;
-    }
-    if (e == g_eCores) g_cpuKind = kind;
-}
-
-// Flyout order: P-cores first, then E-cores (Apple silicon numbers its E-cores first).
-static std::vector<int> CpuOrder(size_t n)
-{
-    std::vector<int> order;
-    for (int pass = 0; pass < 2; pass++)
-        for (size_t i = 0; i < n; i++)
-        {
-            bool isE = i < g_cpuKind.size() && g_cpuKind[i] == 'E';
-            if (isE == (pass == 1)) order.push_back((int)i);
-        }
-    return order;
+    g_coreKinds = [parts componentsJoinedByString:@"+"];
 }
 
 // Flyout name of logical processor i: "C0 T0" / "C0 T1" with Hyper-Threading (Intel), "C3" for a
-// core with one thread. On Apple silicon with known P/E cores: "P0" ... and "E0" ..., each kind
-// counted on its own. Counted from 0 like the system.
+// core with one thread. Counted from 0 like the system.
 static NSString* ThreadName(int i)
 {
-    if ((size_t)i < g_cpuKind.size())
-    {
-        int n = 0;
-        for (int j = 0; j < i; j++)
-            if (g_cpuKind[(size_t)j] == g_cpuKind[(size_t)i]) n++;
-        return [NSString stringWithFormat:@"%c%d", g_cpuKind[(size_t)i], n];
-    }
     if (g_threadsPerCore > 1)
         return [NSString stringWithFormat:@"C%d T%d", i / g_threadsPerCore, i % g_threadsPerCore];
     return [NSString stringWithFormat:@"C%d", i];
@@ -582,14 +541,18 @@ static NSString* FormatTooltip(const Sample& s)
 
 // ===================================================================== flyout
 // Click on the menu bar icon: a small dark panel under it. It closes when it loses focus, on Esc,
-// or when the icon is clicked again. Its title bar holds two toggles, grey when off and white
+// or when the icon is clicked again. Its title bar holds three toggles, grey when off and white
 // bold when on:
-//   Pin     keeps it open: it no longer closes on losing focus and can be dragged by the
-//           title bar. Esc or a click on the icon still closes it.
-//   On top  keeps a pinned flyout above other windows.
-// Both toggles, the position, and whether a pinned flyout is open are remembered; a flyout that
+//   Compact  bars only: no text, no frames, half the width. There is no title bar; the toggles
+//            appear as icons over the top-right corner while the mouse is over the flyout, and
+//            go 1 s after it leaves.
+//   On top   keeps a pinned flyout above other windows.
+//   Pin      keeps it open: it no longer closes on losing focus and can be dragged from
+//            anywhere. Esc or a click on the icon still closes it.
+// The toggles, the position, and whether a pinned flyout is open are remembered; a flyout that
 // was pinned and open when PerfTray quit opens again at start.
-// Body: plain bars, label left and value right, no warning zone.
+// Body: plain bars, label left and value right, no warning zone. Threads are yellow-green, a
+// shade apart from the CPU total.
 //
 //   CPU (total)                  1 bar
 //   threads                      4 per row
@@ -603,14 +566,17 @@ static NSFont *g_font, *g_fontBold;
 static Sample g_last;            // latest reading, drawn by the flyout
 static double g_flyoutHiddenAt;  // to tell "click that closed it" from "click to open"
 
-static bool g_pinned, g_onTop;
+static bool g_pinned, g_onTop, g_compact;
 static bool g_flyoutWasOpen;     // read at start: pinned and open when PerfTray last quit
 static bool g_hasFlyoutPos;
 static CGFloat g_flyoutX, g_flyoutTop; // top-left of a pinned flyout, screen coordinates (y up)
-static NSRect g_rcPin, g_rcOnTop;      // title-bar toggles, view coordinates (y down)
+static NSRect g_rcCompact, g_rcOnTop, g_rcPin; // toggles, view coordinates (y down)
 static CGFloat g_titleH;
-enum { kHoverNone, kHoverOnTop, kHoverPin };
+enum { kHoverNone, kHoverCompact, kHoverOnTop, kHoverPin };
 static int g_hover;
+static bool g_overlay;           // compact: the toggles are showing
+static NSTimer* g_overlayTimer;  // hides them 1 s after the mouse leaves
+static const uint32_t kThreadColor = 0xA8D84C; // yellow-green: CPU's family, apart from the total
 
 // Dark panel colours.
 static const uint32_t kPanelBg = 0x202020;
@@ -650,6 +616,19 @@ static const char* const kIconPinned[kIconSize] = { // filled head
     ".....#.....",
     ".....#.....",
     ".....#.....",
+    "...........",
+};
+static const char* const kIconCompact[kIconSize] = { // bars only
+    "...........",
+    "#########..",
+    "...........",
+    "#####......",
+    "...........",
+    "###########",
+    "...........",
+    "######.....",
+    "...........",
+    "########...",
     "...........",
 };
 static const char* const kIconOnTop[kIconSize] = { // arrow up to a bar
@@ -713,14 +692,20 @@ static void DrawPixelIcon(const char* const rows[], CGFloat x, CGFloat y, uint32
             if (rows[r][col] == '#') NSRectFill(NSMakeRect(x + col, y + r, 1, 1));
 }
 
-// Inside of a bar (no frame): dark track, coloured fill, label left, value right.
-static void DrawBar(NSRect r, double frac, uint32_t rgb, NSString* label, NSString* value, CGFloat textPad, CGFloat scale)
+// Dark track with the coloured fill.
+static void DrawLevel(NSRect r, double frac, uint32_t rgb, CGFloat scale)
 {
     FillSolid(r, kCellTrack);
     if (!(frac > 0)) frac = 0;
     if (frac > 1) frac = 1;
     CGFloat w = round(frac * r.size.width * scale) / scale; // whole pixels
     if (w > 0) FillSolid(NSMakeRect(r.origin.x, r.origin.y, w, r.size.height), FillColor(rgb));
+}
+
+// Inside of a bar (no frame): the level, label left, value right.
+static void DrawBar(NSRect r, double frac, uint32_t rgb, NSString* label, NSString* value, CGFloat textPad, CGFloat scale)
+{
+    DrawLevel(r, frac, rgb, scale);
     NSRect t = NSInsetRect(r, textPad, 0);
     CGFloat vw = value.length ? TextWidth(value, g_font) + textPad : 0;
     DrawString(value, t, g_font, kCellText, kRight);
@@ -735,46 +720,120 @@ static void DrawCell(NSRect r, double frac, uint32_t rgb, NSString* label, NSStr
     DrawBar(NSInsetRect(r, 1, 1), frac, rgb, label, value, textPad, scale);
 }
 
-// Title bar: "PerfTray" on the left, [On top] | [Pin] on the right, then a 1 pt line.
-// Also sets g_titleH, g_rcOnTop and g_rcPin for hit-testing.
+// Title bar: "PerfTray" on the left, [Compact] | [On top] | [Pin] on the right, then a 1 pt
+// line. Also sets g_titleH and the toggle rectangles for hit-testing.
 static void TitleBar(bool draw, CGFloat W, CGFloat pad, CGFloat gap, CGFloat rowH)
 {
     const CGFloat iconGap = 4, btnPad = 5, sepPad = 2;
     g_titleH = rowH + 2 * gap;
 
-    // Measured in bold, so a toggle keeps its size when it switches on.
-    CGFloat pinW = TextWidth(@"Pin", g_fontBold), topW = TextWidth(@"On top", g_fontBold), sepW = TextWidth(@"|", g_font);
-    const CGFloat top = gap, h = g_titleH - 2 * gap;
+    struct Toggle { NSRect* rc; NSString* text; const char* const* icon; bool on; int id; };
+    const Toggle toggles[] = { // right to left
+        { &g_rcPin, @"Pin", g_pinned ? kIconPinned : kIconPin, g_pinned, kHoverPin },
+        { &g_rcOnTop, @"On top", kIconOnTop, g_onTop, kHoverOnTop },
+        { &g_rcCompact, @"Compact", kIconCompact, g_compact, kHoverCompact },
+    };
+    const int n = 3;
+    const CGFloat sepW = TextWidth(@"|", g_font), top = gap, h = g_titleH - 2 * gap;
     CGFloat right = W - pad + btnPad; // the text lines up with the bars; the hover box may overhang
-    CGFloat bw = 2 * btnPad + kIconSize + iconGap + pinW;
-    g_rcPin = NSMakeRect(right - bw, top, bw, h);
-    const CGFloat sepRight = NSMinX(g_rcPin) - sepPad, sepLeft = sepRight - sepW;
-    right = sepLeft - sepPad;
-    bw = 2 * btnPad + kIconSize + iconGap + topW;
-    g_rcOnTop = NSMakeRect(right - bw, top, bw, h);
+    CGFloat sepLeft[n] = {};
+    for (int i = 0; i < n; i++)
+    {
+        // Measured in bold, so a toggle keeps its size when it switches on.
+        CGFloat bw = 2 * btnPad + kIconSize + iconGap + TextWidth(toggles[i].text, g_fontBold);
+        *toggles[i].rc = NSMakeRect(right - bw, top, bw, h);
+        sepLeft[i] = NSMinX(*toggles[i].rc) - sepPad - sepW;
+        right = sepLeft[i] - sepPad;
+    }
     if (!draw) return;
 
-    DrawString(@"PerfTray", NSMakeRect(pad, 0, NSMinX(g_rcOnTop) - pad, g_titleH), g_font, kTitleText, kLeft);
-    DrawString(@"|", NSMakeRect(sepLeft, 0, sepW, g_titleH), g_font, kSeparator, kCenter);
-
-    auto toggle = [&](NSRect r, bool on, bool hover, const char* const* icon, NSString* text) {
-        if (hover) FillSolid(r, kToggleHover);
-        uint32_t c = on ? kToggleOn : kToggleOff;
+    DrawString(@"PerfTray", NSMakeRect(pad, 0, NSMinX(*toggles[n - 1].rc) - pad, g_titleH), g_font, kTitleText, kLeft);
+    for (int i = 0; i < n; i++)
+    {
+        const Toggle& tg = toggles[i];
+        NSRect r = *tg.rc;
+        if (i < n - 1) DrawString(@"|", NSMakeRect(sepLeft[i], 0, sepW, g_titleH), g_font, kSeparator, kCenter);
+        if (g_hover == tg.id) FillSolid(r, kToggleHover);
+        uint32_t c = tg.on ? kToggleOn : kToggleOff;
         CGFloat ix = r.origin.x + btnPad, iy = r.origin.y + floor((r.size.height - kIconSize) / 2);
-        DrawPixelIcon(icon, ix, iy, c);
+        DrawPixelIcon(tg.icon, ix, iy, c);
         CGFloat tx = ix + kIconSize + iconGap;
-        DrawString(text, NSMakeRect(tx, r.origin.y, NSMaxX(r) - tx, r.size.height), on ? g_fontBold : g_font, c, kLeft);
-    };
-    toggle(g_rcOnTop, g_onTop, g_hover == kHoverOnTop, kIconOnTop, @"On top");
-    toggle(g_rcPin, g_pinned, g_hover == kHoverPin, g_pinned ? kIconPinned : kIconPin, @"Pin");
+        DrawString(tg.text, NSMakeRect(tx, r.origin.y, NSMaxX(r) - tx, r.size.height), tg.on ? g_fontBold : g_font, c, kLeft);
+    }
 
     FillSolid(NSMakeRect(0, g_titleH - 1, W, 1), kCellFrame);
+}
+
+// Compact: the three toggles as icons in a box over the top-right corner (inside the 1 pt
+// border), while g_overlay.
+static void Overlay(bool draw, CGFloat W)
+{
+    const CGFloat btnPad = 4, bw = kIconSize + 2 * btnPad, right = W - 1, top = 1;
+    g_rcPin = NSMakeRect(right - bw, top, bw, bw);
+    g_rcOnTop = NSMakeRect(right - 2 * bw, top, bw, bw);
+    g_rcCompact = NSMakeRect(right - 3 * bw, top, bw, bw);
+    if (!draw || !g_overlay) return;
+
+    FillSolid(NSMakeRect(NSMinX(g_rcCompact) - 1, top, 3 * bw + 1, bw + 1), kCellFrame); // 1 pt line left and below
+    FillSolid(NSMakeRect(NSMinX(g_rcCompact), top, 3 * bw, bw), kPanelBg);
+    auto icon = [&](NSRect r, int id, bool on, const char* const* rows) {
+        if (g_hover == id) FillSolid(r, kToggleHover);
+        DrawPixelIcon(rows, r.origin.x + btnPad, r.origin.y + btnPad, on ? kToggleOn : kToggleOff);
+    };
+    icon(g_rcCompact, kHoverCompact, g_compact, kIconCompact);
+    icon(g_rcOnTop, kHoverOnTop, g_onTop, kIconOnTop);
+    icon(g_rcPin, kHoverPin, g_pinned, g_pinned ? kIconPinned : kIconPin);
+}
+
+// Compact body: the same rows as bars only, 4 pt tall and 1 pt apart, 3 pt between groups, no
+// frames, half the width.
+static CGFloat CompactLayout(bool draw, CGFloat scale, CGFloat* width)
+{
+    const CGFloat barH = 4, gap = 1, groupGap = 3, pad = 1 + groupGap, W = 160, inner = W - 2 * pad;
+    *width = W;
+    g_titleH = 0;
+
+    double f[kBars];
+    Fractions(g_last, g_settings, f);
+    CGFloat y = pad;
+    auto row = [&](int cols, int col, double frac, uint32_t rgb) {
+        if (!draw) return;
+        CGFloat cw = floor((inner - (cols - 1) * gap) / cols);
+        NSRect r = NSMakeRect(pad + col * (cw + gap), y, cw, barH);
+        if (col == cols - 1) r.size.width = pad + inner - r.origin.x;
+        DrawLevel(r, frac, rgb, scale);
+    };
+
+    row(1, 0, f[0], kBarColors[0]); // CPU
+    y += barH + gap;
+    int n = (int)g_coreLoad.size();
+    for (int i = 0; i < n; i++)
+    {
+        row(4, i % 4, g_coreLoad[(size_t)i] / 100, kThreadColor);
+        if (i % 4 == 3 || i == n - 1) y += barH + gap;
+    }
+    y += groupGap - gap;
+    for (int i = 1; i <= 3; i++) // RAM, GPU, VRAM
+    {
+        row(1, 0, f[i], kBarColors[i]);
+        y += barH + (i < 3 ? gap : groupGap);
+    }
+    row(2, 0, f[4], kBarColors[4]); // Disk R | W
+    row(2, 1, f[5], kBarColors[5]);
+    y += barH + gap;
+    row(2, 0, f[6], kBarColors[6]); // Net up | down
+    row(2, 1, f[7], kBarColors[7]);
+    y += barH + pad;
+
+    Overlay(draw, W); // last: it covers the bars
+    return y;
 }
 
 // Lays out (and, with draw, paints) the flyout into the current (flipped) context.
 // Returns the height; *width gets the width. Points.
 static CGFloat FlyoutLayout(bool draw, CGFloat scale, CGFloat* width)
 {
+    if (g_compact) return CompactLayout(draw, scale, width);
     const CGFloat pad = 8, gap = 4, groupGap = 10, textPad = 5, W = 320, inner = W - 2 * pad;
     const CGFloat rowH = LineHeight(g_font) + 6;
     *width = W;
@@ -796,24 +855,22 @@ static CGFloat FlyoutLayout(bool draw, CGFloat scale, CGFloat* width)
         DrawCell(r, frac, rgb, label, value, textPad, scale);
     };
 
-    // CPU total ("CPU  8C 16T", or "CPU  6P+4E 10T" on Apple silicon)
-    if (g_hybrid) label = [NSString stringWithFormat:@"CPU   %dP+%dE  %dT", g_pCores, g_eCores, g_threads];
+    // CPU total ("CPU  8C 16T", or "CPU  8P+4E 12T" / "CPU  6S+12P 18T" on Apple silicon)
+    if (g_coreKinds) label = [NSString stringWithFormat:@"CPU   %@  %dT", g_coreKinds, g_threads];
     else if (g_physCores) label = [NSString stringWithFormat:@"CPU   %dC  %dT", g_physCores, g_threads];
     else label = @"CPU";
     value = [NSString stringWithFormat:@"%.0f%%", s.cpu];
     row(1, 0, f[0], kBarColors[0]);
     y += rowH + gap;
 
-    // Threads, 4 per row: just the name ("C0 T1", "P0", "E0"); the bar length shows the load.
+    // Threads, 4 per row: just the name ("C0", "C0 T1"); the bar length shows the load.
     value = @"";
-    std::vector<int> order = CpuOrder(g_coreLoad.size());
-    int n = (int)order.size();
-    for (int d = 0; d < n; d++)
+    int n = (int)g_coreLoad.size();
+    for (int i = 0; i < n; i++)
     {
-        int i = order[(size_t)d];
         label = ThreadName(i);
-        row(4, d % 4, g_coreLoad[(size_t)i] / 100, kBarColors[0]);
-        if (d % 4 == 3 || d == n - 1) y += rowH + gap;
+        row(4, i % 4, g_coreLoad[(size_t)i] / 100, kThreadColor);
+        if (i % 4 == 3 || i == n - 1) y += rowH + gap;
     }
     y += groupGap - gap;
 
@@ -887,15 +944,25 @@ static void PaintFlyout(NSSize size, CGFloat scale)
                                                          owner:self
                                                       userInfo:nil]];
 }
-- (void)mouseMoved:(NSEvent*)e { SetHover(HoverAt([self convertPoint:e.locationInWindow fromView:nil])); }
-- (void)mouseExited:(NSEvent*)e { SetHover(kHoverNone); }
+- (void)mouseMoved:(NSEvent*)e
+{
+    MouseOver(true);
+    SetHover(HoverAt([self convertPoint:e.locationInWindow fromView:nil]));
+}
+- (void)mouseEntered:(NSEvent*)e { MouseOver(true); }
+- (void)mouseExited:(NSEvent*)e
+{
+    SetHover(kHoverNone);
+    MouseOver(false);
+}
 - (void)mouseDown:(NSEvent*)e
 {
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
     int hit = HoverAt(p);
     if (hit == kHoverPin) TogglePin();
     else if (hit == kHoverOnTop) ToggleOnTop();
-    else if (g_pinned && p.y < g_titleH) [self.window performWindowDragWithEvent:e]; // pinned: the title bar drags
+    else if (hit == kHoverCompact) ToggleCompact();
+    else if (g_pinned) [self.window performWindowDragWithEvent:e]; // pinned: drag it from anywhere but the toggles
 }
 - (void)keyDown:(NSEvent*)e
 {
@@ -919,6 +986,7 @@ static void LoadFlyoutState()
     NSUserDefaults* d = Defaults();
     g_pinned = [d boolForKey:@"FlyoutPinned"];
     g_onTop = [d boolForKey:@"FlyoutOnTop"];
+    g_compact = [d boolForKey:@"FlyoutCompact"];
     g_flyoutWasOpen = [d boolForKey:@"FlyoutOpen"];
     if ([d objectForKey:@"FlyoutX"] && [d objectForKey:@"FlyoutY"])
     {
@@ -930,9 +998,11 @@ static void LoadFlyoutState()
 
 static void SaveFlyoutState()
 {
+    if (g_noSave) return;
     NSUserDefaults* d = Defaults();
     [d setBool:g_pinned forKey:@"FlyoutPinned"];
     [d setBool:g_onTop forKey:@"FlyoutOnTop"];
+    [d setBool:g_compact forKey:@"FlyoutCompact"];
     [d setBool:(g_pinned && g_panel.visible) forKey:@"FlyoutOpen"];
 }
 
@@ -942,6 +1012,7 @@ static void SaveFlyoutPos()
     g_flyoutX = r.origin.x;
     g_flyoutTop = NSMaxY(r);
     g_hasFlyoutPos = true;
+    if (g_noSave) return;
     [Defaults() setInteger:lround(g_flyoutX) forKey:@"FlyoutX"];
     [Defaults() setInteger:lround(g_flyoutTop) forKey:@"FlyoutY"];
 }
@@ -965,6 +1036,9 @@ static void HideFlyout()
     [g_panel orderOut:nil];
     g_flyoutHiddenAt = Now();
     g_hover = kHoverNone;
+    g_overlay = false;
+    [g_overlayTimer invalidate];
+    g_overlayTimer = nil;
     SaveFlyoutState();
 }
 
@@ -1052,10 +1126,57 @@ static void ToggleOnTop()
     g_view.needsDisplay = YES;
 }
 
+// Switching size keeps the top-left corner where it is, unless the panel would then stick out
+// of the screen.
+static void ToggleCompact()
+{
+    g_compact = !g_compact;
+    g_overlay = g_compact; // the mouse is over the flyout
+    g_hover = kHoverNone;
+    NSRect fr = g_panel.frame;
+    CGFloat w = 0, h = FlyoutLayout(false, 2, &w);
+    CGFloat x = fr.origin.x, top = NSMaxY(fr);
+    NSRect wa = (g_panel.screen ?: [NSScreen mainScreen]).visibleFrame;
+    if (x > NSMaxX(wa) - w) x = NSMaxX(wa) - w;
+    if (x < NSMinX(wa)) x = NSMinX(wa);
+    if (top - h < NSMinY(wa)) top = NSMinY(wa) + h;
+    if (top > NSMaxY(wa)) top = NSMaxY(wa);
+    [g_panel setFrame:NSMakeRect(x, top - h, w, h) display:NO];
+    if (g_pinned) SaveFlyoutPos();
+    SaveFlyoutState();
+    g_view.needsDisplay = YES;
+}
+
+// Compact: the toggles show while the mouse is over the flyout and go 1 s after it leaves.
+static void MouseOver(bool inside)
+{
+    [g_overlayTimer invalidate];
+    g_overlayTimer = nil;
+    if (!g_compact) return;
+    if (inside)
+    {
+        if (!g_overlay)
+        {
+            g_overlay = true;
+            g_view.needsDisplay = YES;
+        }
+        return;
+    }
+    if (!g_overlay) return;
+    g_overlayTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:NO block:^(NSTimer* t) {
+        (void)t;
+        g_overlayTimer = nil;
+        g_overlay = false;
+        g_view.needsDisplay = YES;
+    }];
+}
+
 static int HoverAt(NSPoint p)
 {
+    if (g_compact && !g_overlay) return kHoverNone;
     if (NSPointInRect(p, g_rcPin)) return kHoverPin;
     if (NSPointInRect(p, g_rcOnTop)) return kHoverOnTop;
+    if (NSPointInRect(p, g_rcCompact)) return kHoverCompact;
     return kHoverNone;
 }
 
@@ -1093,12 +1214,13 @@ static void SetHover(int h)
 @interface SettingsDelegate : NSObject <NSWindowDelegate>
 - (void)ok:(id)sender;
 - (void)checkForUpdates:(id)sender;
-- (void)website:(id)sender;
+- (void)about:(id)sender;
+- (void)removeSettings:(id)sender;
 @end
 
 static SettingsWindow* g_settingsWin;
 static SettingsDelegate* g_settingsDelegate;
-static NSTextField *g_fInterval, *g_fNetDown, *g_fNetUp, *g_fDisk, *g_updateStatus;
+static NSTextField *g_fInterval, *g_fNetDown, *g_fNetUp, *g_fDisk;
 static NSButton *g_cbAutoStart, *g_btnUpdate;
 static bool g_autoStartWhenOpened; // login items are only touched if the box was changed
 
@@ -1110,6 +1232,7 @@ static bool g_autoStartWhenOpened; // login items are only touched if the box wa
 static NSString* const kReleasesUrl = @"https://github.com/zhouyi311/performance-monitor/releases/latest";
 static NSString* const kLatestApi = @"https://api.github.com/repos/zhouyi311/performance-monitor/releases/latest";
 static NSString* const kWebsiteUrl = @"https://ez2run.com";
+static NSString* const kGitHubUrl = @"https://github.com/zhouyi311/performance-monitor";
 static bool g_updateAvailable, g_checking;
 
 static NSString* AppVersion()
@@ -1149,22 +1272,52 @@ static void FetchLatest(void (^done)(NSString* tag))
                                      }] resume];
 }
 
+// The result shows on the button itself: "Download 1.5.0" (opens the release page), "Up to Date",
+// or "Check Failed" (a click tries again).
 static void ShowUpdateResult(NSString* tag)
 {
     g_checking = false;
     if (!g_settingsWin) return; // closed meanwhile
     g_btnUpdate.enabled = YES;
     if (!tag)
-        g_updateStatus.stringValue = @"Could not check for updates. Please try again later.";
+        g_btnUpdate.title = @"Check Failed";
     else if (PackVersion(tag) > PackVersion(AppVersion()))
     {
         NSString* v = [tag hasPrefix:@"v"] ? [tag substringFromIndex:1] : tag;
-        g_updateStatus.stringValue = [NSString stringWithFormat:@"Version %@ is available.", v];
-        g_btnUpdate.title = @"Download";
+        g_btnUpdate.title = [NSString stringWithFormat:@"Download %@", v];
         g_updateAvailable = true;
     }
     else
-        g_updateStatus.stringValue = [NSString stringWithFormat:@"PerfTray %@ is the latest version.", AppVersion()];
+        g_btnUpdate.title = @"Up to Date";
+}
+
+// About: the standard panel (icon, name, version) with one sentence and the links.
+static void ShowAbout()
+{
+    NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+    ps.alignment = NSTextAlignmentCenter;
+    NSDictionary* base = @{
+        NSFontAttributeName : [NSFont systemFontOfSize:11],
+        NSForegroundColorAttributeName : [NSColor labelColor],
+        NSParagraphStyleAttributeName : ps
+    };
+    NSMutableAttributedString* t = [[NSMutableAttributedString alloc]
+        initWithString:@"CPU, memory, GPU, disk and network load as small bars in the menu bar.\n\n"
+            attributes:base];
+    auto link = [&](NSString* text, NSString* url) {
+        NSMutableDictionary* a = [base mutableCopy];
+        a[NSLinkAttributeName] = [NSURL URLWithString:url];
+        [t appendAttributedString:[[NSAttributedString alloc] initWithString:text attributes:a]];
+    };
+    link(@"ez2run.com", kWebsiteUrl);
+    [t appendAttributedString:[[NSAttributedString alloc] initWithString:@"     " attributes:base]];
+    link(@"GitHub", kGitHubUrl);
+    [NSApp activateIgnoringOtherApps:YES];
+    [NSApp orderFrontStandardAboutPanelWithOptions:@{
+        NSAboutPanelOptionCredits : t,
+        NSAboutPanelOptionApplicationIcon : [[NSWorkspace sharedWorkspace] iconForFile:[NSBundle mainBundle].bundlePath],
+        NSAboutPanelOptionVersion : @"" // no "(build)" after the version
+    }];
 }
 
 static void OpenUrl(NSString* url) { [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]]; }
@@ -1180,16 +1333,32 @@ static void OpenUrl(NSString* url) { [[NSWorkspace sharedWorkspace] openURL:[NSU
     }
     if (g_checking) return;
     g_checking = true;
-    g_updateStatus.stringValue = @"Checking for updates…";
+    g_btnUpdate.title = @"Checking…";
     g_btnUpdate.enabled = NO;
     FetchLatest(^(NSString* tag) { ShowUpdateResult(tag); });
 }
-- (void)website:(id)sender { OpenUrl(kWebsiteUrl); }
+- (void)about:(id)sender { ShowAbout(); }
+// Removes the saved settings (the plist in ~/Library/Preferences) and the login item, then quits.
+- (void)removeSettings:(id)sender
+{
+    NSAlert* a = [[NSAlert alloc] init];
+    a.messageText = @"Remove PerfTray's settings and its login item, then quit?";
+    a.informativeText = @"PerfTray starts with the default settings next time. To remove it completely, move "
+                        @"PerfTray to the Trash afterwards.";
+    [a addButtonWithTitle:@"Remove and Quit"];
+    [a addButtonWithTitle:@"Cancel"];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    g_noSave = true;
+    NSString* bid = [NSBundle mainBundle].bundleIdentifier;
+    if (bid) [Defaults() removePersistentDomainForName:bid];
+    SetAutoStart(false);
+    [NSApp terminate:nil];
+}
 - (BOOL)windowShouldClose:(NSWindow*)w { return TrySaveSettings(); }
 - (void)windowWillClose:(NSNotification*)n
 {
     g_settingsWin = nil;
-    g_fInterval = g_fNetDown = g_fNetUp = g_fDisk = g_updateStatus = nil;
+    g_fInterval = g_fNetDown = g_fNetUp = g_fDisk = nil;
     g_cbAutoStart = g_btnUpdate = nil;
 }
 @end
@@ -1278,7 +1447,7 @@ static void BuildSettingsWindow(bool firstRun)
                                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                                             backing:NSBackingStoreBuffered
                                                               defer:NO];
-        g_settingsWin.title = @"PerfTray Settings";
+        g_settingsWin.title = [NSString stringWithFormat:@"PerfTray %@", AppVersion()];
         g_settingsWin.releasedWhenClosed = NO;
         if (!g_settingsDelegate) g_settingsDelegate = [[SettingsDelegate alloc] init];
         g_settingsWin.delegate = g_settingsDelegate;
@@ -1307,13 +1476,12 @@ static void BuildSettingsWindow(bool firstRun)
         g_cbAutoStart.state = (firstRun || g_autoStartWhenOpened) ? NSControlStateValueOn : NSControlStateValueOff;
         [v addSubview:g_cbAutoStart];
 
-        g_updateStatus = AddLabel(v, [NSString stringWithFormat:@"PerfTray %@", AppVersion()], 16, 204, W - 32);
-        g_updateStatus.textColor = [NSColor secondaryLabelColor];
         g_updateAvailable = g_checking = false;
+        g_btnUpdate = AddButton(v, @"Check for Updates", @selector(checkForUpdates:), 16, 200, 150);
+        AddButton(v, @"Remove Settings…", @selector(removeSettings:), NSMaxX(g_btnUpdate.frame) + 8, 200, 150);
 
         const CGFloat by = H - 16 - 28;
-        g_btnUpdate = AddButton(v, @"Check for Updates", @selector(checkForUpdates:), 16, by, 150);
-        AddButton(v, @"Website", @selector(website:), NSMaxX(g_btnUpdate.frame) + 8, by, 90);
+        AddButton(v, @"About", @selector(about:), 16, by, 80);
         NSButton* ok = AddButton(v, @"OK", @selector(ok:), W - 16 - 80, by, 80);
         ok.keyEquivalent = @"\r";
 
@@ -1391,7 +1559,6 @@ static AppDelegate* g_delegate;
 
     LoadSettings(g_settings);
     ReadTopology();
-    ReadCoreKinds();
     SamplerInit();
     CreateFonts();
     LoadFlyoutState();
@@ -1550,7 +1717,6 @@ static int SelfTest(const char* dirArg)
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     [NSApplication sharedApplication];
     ReadTopology();
-    ReadCoreKinds();
     SamplerInit();
 
     Settings st; // defaults
@@ -1562,7 +1728,7 @@ static int SelfTest(const char* dirArg)
         SamplerRead(s);
         [text appendFormat:@"--- sample %d\n%@\n", i + 1, FormatTooltip(s)];
     }
-    [text appendFormat:@"--- topology: %d cores (%d P, %d E), %d threads, %d per core\n", g_physCores, g_pCores, g_eCores,
+    [text appendFormat:@"--- topology: %d cores (%@), %d threads, %d per core\n", g_physCores, g_coreKinds ?: @"one kind",
                        g_threads, g_threadsPerCore];
     [text appendFormat:@"--- per-thread load (%zu):", g_coreLoad.size()];
     for (size_t i = 0; i < g_coreLoad.size(); i++) [text appendFormat:@" %@=%.0f%%", ThreadName((int)i), g_coreLoad[i]];
@@ -1584,23 +1750,43 @@ static int SelfTest(const char* dirArg)
     WriteFlyout(dir, @"flyout.png", 2);
     g_pinned = g_onTop = true; // the title bar with both toggles on
     WriteFlyout(dir, @"flyout-pinned.png", 2);
+    g_compact = true;
+    WriteFlyout(dir, @"flyout-compact.png", 2);
+    g_overlay = true; // the mouse over it
+    g_hover = kHoverOnTop;
+    WriteFlyout(dir, @"flyout-compact-hover.png", 2);
+    g_compact = g_overlay = false;
+    g_hover = kHoverNone;
 
     // The settings window, drawn without showing it.
     BuildSettingsWindow(false);
-    NSView* sv = g_settingsWin.contentView;
+    NSView* sv = g_settingsWin.contentView.superview ?: g_settingsWin.contentView; // with the title bar
     NSBitmapImageRep* srep = [sv bitmapImageRepForCachingDisplayInRect:sv.bounds];
     [sv cacheDisplayInRect:sv.bounds toBitmapImageRep:srep];
     [[srep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
         writeToFile:[dir stringByAppendingPathComponent:@"settings.png"]
          atomically:YES];
 
-    // A made-up M1-like CPU: E-cores numbered first by the system, shown after the P-cores.
-    g_hybrid = true;
-    g_pCores = g_eCores = 4;
-    g_physCores = g_threads = 8;
+    // The About panel.
+    ShowAbout();
+    for (NSWindow* w in NSApp.windows)
+        if (w != g_settingsWin && w != g_panel && w.visible && w.contentView)
+        {
+            NSView* av = w.contentView.superview ?: w.contentView;
+            NSBitmapImageRep* arep = [av bitmapImageRepForCachingDisplayInRect:av.bounds];
+            [av cacheDisplayInRect:av.bounds toBitmapImageRep:arep];
+            [[arep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+                writeToFile:[dir stringByAppendingPathComponent:@"about.png"]
+                 atomically:YES];
+            break;
+        }
+
+    // A made-up M5 Max-like CPU: the kinds as macOS names them, threads plain C names.
+    g_coreKinds = @"6S+12P";
+    g_physCores = g_threads = 18;
     g_threadsPerCore = 1;
-    g_cpuKind = { 'E', 'E', 'E', 'E', 'P', 'P', 'P', 'P' };
-    g_coreLoad = { 5, 10, 15, 20, 90, 70, 50, 30 };
+    g_coreLoad.assign(18, 0);
+    for (size_t i = 0; i < 18; i++) g_coreLoad[i] = (double)((i * 37) % 100);
     WriteFlyout(dir, @"flyout-hybrid.png", 2);
 
     // The update check, as the button runs it.
